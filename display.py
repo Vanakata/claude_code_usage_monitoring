@@ -15,8 +15,10 @@ import sys
 import time
 import types
 from datetime import date
+from functools import lru_cache
 
 import serial
+from PIL import Image, ImageChops, ImageDraw
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -67,6 +69,73 @@ WIDTH, HEIGHT = 320, 480  # portrait dims; landscape -> 480x320 след SetOrie
 # Динамични региони — render_mod.BIG_DYN_REGIONS ги дава по mode (calm/5h/wk/ctx).
 # Използваме ги за инкрементален redraw — пълен кадър само при mode-change,
 # ден/тема/аларма/email промени.
+
+# Запас извън външния ръб на пръстена, който dirty rect маската още хваща.
+_MASK_PAD = 4
+
+
+@lru_cache(maxsize=None)
+def _ring_masks(geom, size=(480, 320)):
+    """(анулус, център) — L маски 0/255 за пръстен geom=(cx, cy, r, th).
+
+    Центърът е дискът вътре в stroke-а (числото), анулусът — останалото до r+_MASK_PAD.
+    Двете покриват целия диск, без застъпване.
+    """
+    cx, cy, r, th = geom
+    ctr = Image.new("L", size, 0)
+    ri = r - th  # вътрешният ръб на stroke-а е r-th+1
+    ImageDraw.Draw(ctr).ellipse([cx - ri, cy - ri, cx + ri, cy + ri], fill=255)
+    ann = Image.new("L", size, 0)
+    ro = r + _MASK_PAD
+    ImageDraw.Draw(ann).ellipse([cx - ro, cy - ro, cx + ro, cy + ro], fill=255)
+    return ImageChops.subtract(ann, ctr), ctr
+
+
+def _area(box) -> int:
+    return (box[2] - box[0]) * (box[3] - box[1])
+
+
+def ring_dirty_rects(prev: Image.Image, cur: Image.Image, geoms) -> list:
+    """Bbox-ове (x0, y0, x1, y1) на разликата prev→cur в пръстените `geoms`.
+
+    За всеки пръстен — отделен bbox за анулуса (дъгата) и за центъра (числото): при
+    sweep дъгата мърда в единия край, а числото е в средата, и общ bbox би пратил
+    целия пръстен. Сливат се само ако обединението не е по-голямо от двете поотделно.
+    """
+    r, g, b = ImageChops.difference(prev, cur).split()
+    diff = ImageChops.lighter(ImageChops.lighter(r, g), b)  # >0 където и да е канал
+    out = []
+    for geom in geoms:
+        ann, ctr = _ring_masks(geom, prev.size)
+        boxes = [bb for bb in (ImageChops.darker(diff, ann).getbbox(),
+                               ImageChops.darker(diff, ctr).getbbox()) if bb]
+        if len(boxes) == 2:
+            a, c = boxes
+            union = (min(a[0], c[0]), min(a[1], c[1]), max(a[2], c[2]), max(a[3], c[3]))
+            if _area(union) <= _area(a) + _area(c):
+                boxes = [union]
+        out.extend(boxes)
+    return out
+
+
+def _push(lcd, frame: Image.Image, box) -> None:
+    """Праща `box` от `frame` и го отразява в lcd._dash_frame (огледалото на екрана)."""
+    tile = frame.crop(box)
+    lcd.DisplayPILImage(tile, box[0], box[1])
+    lcd._dash_frame.paste(tile, box[:2])
+
+
+def push_ring_delta(lcd, frame: Image.Image, mode, keys) -> list:
+    """Праща само промененото в пръстените `keys` спрямо последно изпратения кадър.
+
+    Връща пратените box-ове. Иска lcd._dash_frame — render() го държи след всеки
+    пълен кадър и инкрементален тик.
+    """
+    geoms = [render_mod.RING_GEOM[mode][k] for k in keys]
+    boxes = ring_dirty_rects(lcd._dash_frame, frame, geoms)
+    for box in boxes:
+        _push(lcd, frame, box)
+    return boxes
 
 
 def _resilient_write_line(self, line: bytes) -> None:
@@ -122,6 +191,7 @@ def connect(port: str = COM_PORT) -> LcdCommRevA:
     lcd._dash_base = False  # render() ще нарисува пълния кадър при първото извикване
     lcd._dash_day = None
     lcd._dash_mode = None   # focus mode state (None=calm | "5h" | "wk" | "ctx")
+    lcd._dash_frame = None  # огледало на екрана — база за dirty rects (push_ring_delta)
     return lcd
 
 
@@ -151,6 +221,7 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
                  or prev_mode != mode)
     if need_full:
         lcd.DisplayPILImage(frame, 0, 0)   # пълен кадър
+        lcd._dash_frame = frame
         lcd._dash_base = True
         lcd._dash_day = today
         lcd._dash_theme = theme
@@ -158,8 +229,8 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
         lcd._dash_email = email
         lcd._dash_mode = mode
     else:
-        for (x, y, x2, y2) in render_mod.BIG_DYN_REGIONS.get(mode, []):
-            lcd.DisplayPILImage(frame.crop((x, y, x2, y2)), x, y)
+        for box in render_mod.BIG_DYN_REGIONS.get(mode, []):
+            _push(lcd, frame, box)
 
 
 def render_once() -> int:

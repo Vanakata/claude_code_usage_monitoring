@@ -391,49 +391,69 @@ def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
 
 # --- Layout-ове (big = Turing 480x320) ---
 
-def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, fhp, wkp) -> None:
+# Геометрия на пръстените: mode -> ключ -> (cx, cy, r, th). Един източник за layout-а
+# и за анимацията в display.py (dirty rects по пръстен). PIL рисува stroke-а НАВЪТРЕ
+# от bbox-а: външен ръб r, вътрешен r-th+1.
+_GEO_BIG = (145, 180, 95, 20)
+_GEO_MINI_L = (345, 90, 24, 7)
+_GEO_MINI_R = (425, 90, 24, 7)
+RING_GEOM = {
+    None: {"5h": (75, 110, 40, 10), "wk": (200, 110, 40, 10), "ctx": (140, 245, 52, 12)},
+    "5h": {"5h": _GEO_BIG, "wk": _GEO_MINI_L, "ctx": _GEO_MINI_R},
+    "wk": {"wk": _GEO_BIG, "5h": _GEO_MINI_L, "ctx": _GEO_MINI_R},
+    "ctx": {"ctx": _GEO_BIG, "5h": _GEO_MINI_L, "wk": _GEO_MINI_R},
+}
+
+
+def _ctx_ring_look(tok):
+    """(pct, цвят, център) на CTX пръстен по tokens. None -> празен пръстен и „—"."""
+    if tok is None:
+        return None, MUTED, "—"
+    col = _ctx_status_color(sc.status_for(tok))
+    return min(100.0, tok / sc.CTX_LIMIT * 100), col, f"{tok // 1000}K"
+
+
+def _ctx_mini_pct(tok):
+    return (tok / sc.CTX_LIMIT) * 100 if tok is not None else None
+
+
+def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """Calm: малки 3 ring-а ляво (5H, WK, CTX) + cost panel дясно.
 
     Без календар — WK reset е и без това в subtext-а на WK ring-а.
     """
-    # 5H ring (top-left)
-    draw_ring(d, 75, 110, 40, 10, fhp, pct_size=20)
-    d.text((75, 160), "5H", font=_font(FONT_BOLD, 14), fill=TXT, anchor="ma")
-    d.text((75, 178), uc._fmt_delta(fh.remaining()) if fh else "—",
-           font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
-
-    # WK ring (top-right of left col)
-    draw_ring(d, 200, 110, 40, 10, wkp, pct_size=20)
-    d.text((200, 160), "WK", font=_font(FONT_BOLD, 14), fill=TXT, anchor="ma")
-    d.text((200, 178), uc._fmt_delta(wk.remaining()) if wk else "—",
-           font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
+    geo = RING_GEOM[None]
+    # 5H (top-left) и WK (top-right of left col)
+    for key, label, win in (("5h", "5H", fh), ("wk", "WK", wk)):
+        cx, cy, r, th = geo[key]
+        draw_ring(d, cx, cy, r, th, ring[key], pct_size=20)
+        d.text((cx, 160), label, font=_font(FONT_BOLD, 14), fill=TXT, anchor="ma")
+        d.text((cx, 178), uc._fmt_delta(win.remaining()) if win else "—",
+               font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
 
     # CTX ring (bottom, по-голям — гледа се най-често)
-    tok = session.tokens if session else None
-    ctx_status = sc.status_for(tok) if tok is not None else None
-    ctx_col = _ctx_status_color(ctx_status)
-    ctx_pct = (tok / sc.CTX_LIMIT) * 100 if tok is not None else None
-    ctx_val = f"{tok // 1000}K" if tok is not None else "—"
-    _draw_big_ring(d, 140, 245, 52, 12,
-                   min(100.0, ctx_pct) if ctx_pct is not None else None,
-                   ctx_col, ctx_val, 24, ctx_col)
+    cx, cy, r, th = geo["ctx"]
+    ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"])
+    _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val, 24, ctx_col)
     slug = sc.display_slug(session.project_slug) if session else "no session"
-    d.text((140, 305), slug[:22], font=_font(FONT_BOLD, 11), fill=MUTED, anchor="ma")
+    d.text((cx, 305), slug[:22], font=_font(FONT_BOLD, 11), fill=MUTED, anchor="ma")
 
     # Right side: cost panel
     _draw_cost_panel(d, 300, 52, w - 10, h - 8, snap)
 
 
-def _big_focus_rate(d, w: int, h: int, window, win_pct, label: str,
-                    window_total_min: float, snap, mini_rings) -> None:
-    """Общ layout за focus_5h и focus_wk. `mini_rings` = списък (cx,cy,pct,label,sub).
+def _big_focus_rate(d, w: int, h: int, mode: str, window, win_pct, ring,
+                    label: str, window_total_min: float, snap, mini_rings) -> None:
+    """Общ layout за focus_5h и focus_wk. `mini_rings` = списък (ключ,pct,label,sub).
 
     Голяма дъга ляво-център, ETA/reset отдолу, side bar с mini gauges + cost panel.
+    `win_pct` е реалният % (ETA/аларма), `ring[mode]` — показваният в пръстена.
     """
     # Голям ring (ляво-център)
-    color = _ring_color(win_pct)
-    pct_s = f"{win_pct:.0f}%" if win_pct is not None else "—"
-    _draw_big_ring(d, 145, 180, 95, 20, win_pct, color, pct_s, 54)
+    shown = ring[mode]
+    pct_s = f"{shown:.0f}%" if shown is not None else "—"
+    cx, cy, r, th = RING_GEOM[mode][mode]
+    _draw_big_ring(d, cx, cy, r, th, shown, _ring_color(shown), pct_s, 54)
     d.text((145, 55), label, font=_font(FONT_BOLD, 16), fill=MUTED, anchor="ma")
 
     # Info ред 1: reset at HH:MM / in Xh Ym
@@ -467,47 +487,46 @@ def _big_focus_rate(d, w: int, h: int, window, win_pct, label: str,
     rx0 = 300
     rx1 = w - 10
     # 2 малки gauges горе
-    for cx, cy, pct, lab, sub in mini_rings:
-        _draw_mini_gauge(d, cx, cy, 24, 7, pct, lab, sub)
+    for key, pct, lab, sub in mini_rings:
+        cx, cy, r, th = RING_GEOM[mode][key]
+        _draw_mini_gauge(d, cx, cy, r, th, pct, lab, sub)
     # cost panel долу — отдолу под mini-те
     _draw_cost_panel(d, rx0, 160, rx1, h - 8, snap)
 
 
-def _big_focus_5h(d, w: int, h: int, usage, snap, session, fh, wk, fhp, wkp) -> None:
+def _big_focus_5h(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """5H focus: голям 5h gauge + ETA + страничен WK/CTX + cost."""
     tok = session.tokens if session else None
-    ctx_pct = (tok / sc.CTX_LIMIT) * 100 if tok is not None else None
     ctx_sub = f"{tok // 1000}K" if tok is not None else "—"
     mini = [
-        (345, 90, wkp, "WK", uc._fmt_delta(wk.remaining()) if wk else "—"),
-        (425, 90, ctx_pct, "CTX", ctx_sub),
+        ("wk", ring["wk"], "WK", uc._fmt_delta(wk.remaining()) if wk else "—"),
+        ("ctx", _ctx_mini_pct(ring["ctx"]), "CTX", ctx_sub),
     ]
-    _big_focus_rate(d, w, h, fh, fhp, "5H", 300.0, snap, mini)
+    _big_focus_rate(d, w, h, "5h", fh, fh.utilization if fh else None, ring,
+                    "5H", 300.0, snap, mini)
 
 
-def _big_focus_wk(d, w: int, h: int, usage, snap, session, fh, wk, fhp, wkp) -> None:
+def _big_focus_wk(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """WK focus: голям WK gauge + ETA (седмичен хоризонт) + страничен 5h/CTX + cost."""
     tok = session.tokens if session else None
-    ctx_pct = (tok / sc.CTX_LIMIT) * 100 if tok is not None else None
     ctx_sub = f"{tok // 1000}K" if tok is not None else "—"
     mini = [
-        (345, 90, fhp, "5H", uc._fmt_delta(fh.remaining()) if fh else "—"),
-        (425, 90, ctx_pct, "CTX", ctx_sub),
+        ("5h", ring["5h"], "5H", uc._fmt_delta(fh.remaining()) if fh else "—"),
+        ("ctx", _ctx_mini_pct(ring["ctx"]), "CTX", ctx_sub),
     ]
-    _big_focus_rate(d, w, h, wk, wkp, "WK", 7 * 24 * 60.0, snap, mini)
+    _big_focus_rate(d, w, h, "wk", wk, wk.utilization if wk else None, ring,
+                    "WK", 7 * 24 * 60.0, snap, mini)
 
 
-def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, fhp, wkp) -> None:
+def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """CTX focus: голям CTX gauge (token count в центъра) + compact hint + странична 5H/WK."""
     tok = session.tokens if session else 0
-    ctx_pct = (tok / sc.CTX_LIMIT) * 100 if tok is not None else 0
     status = sc.status_for(tok)
-    ctx_col = _ctx_status_color(status)
-    ctx_val = f"{tok // 1000}K" if tok is not None else "—"
 
-    # Голям CTX ring
-    _draw_big_ring(d, 145, 180, 95, 20,
-                   min(100.0, ctx_pct), ctx_col, ctx_val, 48, ctx_col)
+    # Голям CTX ring (показваната стойност — ring["ctx"]; hint-ът долу е по реалната)
+    ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"])
+    cx, cy, r, th = RING_GEOM["ctx"]["ctx"]
+    _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val, 48, ctx_col)
     d.text((145, 55), "CTX", font=_font(FONT_BOLD, 16), fill=MUTED, anchor="ma")
 
     # Slug + cap: разделен от долната част на пръстена (stroke extends to y≈285)
@@ -528,11 +547,13 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, fhp, wkp) ->
 
     # Right side: mini 5H + WK + cost
     mini = [
-        (345, 90, fhp, "5H", uc._fmt_delta(fh.remaining()) if fh else "—"),
-        (425, 90, wkp, "WK", uc._fmt_delta(wk.remaining()) if wk else "—"),
+        ("5h", "5H", fh),
+        ("wk", "WK", wk),
     ]
-    for cx, cy, pct, lab, sub in mini:
-        _draw_mini_gauge(d, cx, cy, 24, 7, pct, lab, sub)
+    for key, lab, win in mini:
+        cx, cy, r, th = RING_GEOM["ctx"][key]
+        _draw_mini_gauge(d, cx, cy, r, th, ring[key], lab,
+                         uc._fmt_delta(win.remaining()) if win else "—")
     _draw_cost_panel(d, 300, 160, w - 10, h - 8, snap)
 
 
@@ -567,12 +588,17 @@ BIG_DYN_REGIONS = {
 
 
 def render_dashboard(usage, snap, w: int, h: int,
-                     profile=None, session=None, mode=None) -> Image.Image:
+                     profile=None, session=None, mode=None,
+                     ring_override=None) -> Image.Image:
     """Dashboard кадър. Big (480x320) има 4 layout-а: calm (mode=None) + focus_5h/wk/ctx.
 
     `mode` се избира от pick_focus_mode(). Тук НЕ пресмятаме — приема mode-а, за да
     може display.py да държи hysteresis state между tick-овете.
     SmallTV (small, w<400) игнорира mode — винаги показва 2 ring-а (виж render_smalltv).
+
+    `ring_override` ({"5h"|"wk": %, "ctx": tokens}) подменя показаната стойност на
+    пръстена — дъга, цвят и число в центъра — за междинните кадри на анимацията.
+    Всичко извън пръстена (ETA, аларма, hint-ове) остава по реалните данни. Само big.
     """
     _apply_theme(theme_for_now())
     img = Image.new("RGB", (w, h), DB_BG)
@@ -597,12 +623,14 @@ def render_dashboard(usage, snap, w: int, h: int,
 
     if big:
         _draw_big_header(d, w, 44, hdr_fill, alarm, breaches, models, profile)
+        ring = {"5h": fhp, "wk": wkp, "ctx": session.tokens if session else None}
+        ring.update(ring_override or {})
         dispatch = {
             "5h": _big_focus_5h,
             "wk": _big_focus_wk,
             "ctx": _big_focus_ctx,
         }
-        (dispatch.get(mode) or _big_calm)(d, w, h, usage, snap, session, fh, wk, fhp, wkp)
+        (dispatch.get(mode) or _big_calm)(d, w, h, usage, snap, session, fh, wk, ring)
     else:  # 240x240 (SmallTV)
         hh = 30
         d.rectangle([0, 0, w, hh], fill=hdr_fill)
