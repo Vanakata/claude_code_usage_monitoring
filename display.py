@@ -38,6 +38,10 @@ import usage_client as uc  # noqa: E402
 import profile_client as pc  # noqa: E402  — email/org (header overlay)
 import render as render_mod  # noqa: E402  — dashboard renderer (споделен; alias, че да не се сблъска с функцията render())
 
+# rtscts: ако MCU-то задържи CTS, write без timeout блокира целия процес завинаги.
+# Един запис е <=3840 B (ред от bitmap-а) — нормално ~50 ms; 5 s значи, че дисплеят виси.
+SERIAL_WRITE_TIMEOUT = 5.0
+
 
 def _safe_open_serial(self):
     """Замества библиотечния openSerial: RAISE вместо os._exit(0).
@@ -53,7 +57,8 @@ def _safe_open_serial(self):
         if not port:
             raise serial.SerialException("AUTO: дисплеят не е намерен")
         self.com_port = port
-    self.lcd_serial = serial.Serial(self.com_port, 115200, timeout=1, rtscts=True)
+    self.lcd_serial = serial.Serial(self.com_port, 115200, timeout=1, rtscts=True,
+                                    write_timeout=SERIAL_WRITE_TIMEOUT)
 
 
 # Patch-ваме на ниво клас -> покрива и __init__, и Reset(), и всеки retry.
@@ -224,11 +229,13 @@ def _resilient_write_line(self, line: bytes) -> None:
     (HELLO-resync + Clear + orientation) -> следващият кадър е чист.
     Ако устройството наистина го няма, openSerial/resend ще гръмнат -> грешката
     изхвърча -> run.py пак прави reconnect.
+    Write timeout (SERIAL_WRITE_TIMEOUT) изхвърча веднага, без reopen: редът е
+    недописан, протоколът е разместен, а reopen+resend към висящ дисплей пак би чакал.
     """
     try:
         self.serial_write(line)
     except serial.SerialTimeoutException:
-        pass  # твърде бързо — толерираме
+        raise
     except serial.SerialException:
         self._needs_reinit = True
         self.closeSerial()
