@@ -158,7 +158,40 @@ def fmt_override(ov):
                      for k, v in ov.items())
 
 
+def _ring_ink(geom, with_tip):
+    """L картина с всичко, което анимацията може да нарисува за пръстена: пълната дъга
+    и (за CTX) върха на pulse-а при glow=1 на всеки ъгъл."""
+    import math
+    cx, cy, r, th = geom
+    im = Image.new("L", (480, 320), 0)
+    dr = ImageDraw.Draw(im)
+    dr.arc([cx - r, cy - r, cx + r, cy + r], 0, 360, fill=255, width=th)
+    if with_tip:
+        rad, rr = th * 0.65, r - th / 2
+        for i in range(1001):
+            ang = math.radians(-90 + i * 0.36)
+            tx, ty = cx + rr * math.cos(ang), cy + rr * math.sin(ang)
+            dr.ellipse([tx - rad, ty - rad, tx + rad, ty + rad], fill=255)
+    return im
+
+
+def assert_ink_covered():
+    """Всичко, което анимацията рисува, е (1) в маската на пръстена — иначе не се
+    праща, и (2) в BIG_DYN_REGIONS — иначе обикновеният тик не го поправя."""
+    for mode, rings in R.RING_GEOM.items():
+        for key, geom in rings.items():
+            ink = _ring_ink(geom, key == "ctx")
+            mask = ImageChops.lighter(*d._ring_masks(geom))
+            out = ImageChops.subtract(ink, mask).getbbox()
+            assert out is None, f"{mode}/{key}: нарисувано извън маската в {out}"
+            box = ink.getbbox()
+            assert any(x0 <= box[0] and y0 <= box[1] and box[2] <= x1 and box[3] <= y1
+                       for x0, y0, x1, y1 in R.BIG_DYN_REGIONS[mode]), (mode, key, box)
+    print("пръстен + връх: в маската и в BIG_DYN_REGIONS OK")
+
+
 def slice1():
+    assert_ink_covered()
     lim = sc.CTX_LIMIT
     rows = [
         delta_row("calm — и трите пръстена наведнъж (WK прекосява 70% -> цялата дъга)",
@@ -198,7 +231,8 @@ class _Recorder:
 def two_ticks(tick1, tick2):
     """Тик 1 (база) и тик 2 (тригерът). Връща (lcd, recorder, mode2)."""
     lcd = FakeLcd()
-    d.render(lcd, *tick1)
+    with no_sleep():
+        d.render(lcd, *tick1)
     lcd.sent.clear()
     rec = _Recorder(lcd)
     real_sleep = d.time.sleep
@@ -208,25 +242,40 @@ def two_ticks(tick1, tick2):
     finally:
         d.time.sleep = real_sleep
     rec.snap()  # след последната стъпка
-    mode = lcd._dash_mode
     target = R.render_dashboard(tick2[0], tick2[1], 480, 320, profile=_PROFILE,
-                                session=tick2[2], mode=mode)
+                                session=tick2[2], mode=lcd._dash_mode)
+    assert_rings(lcd, target, "след тик 2")
+    return lcd, rec
+
+
+def assert_rings(lcd, target, what):
+    """Пръстените на canvas-а трябва да са точно `target`. Разлика извън тях е регион,
+    който BIG_DYN_REGIONS не покрива — предупреждение, не грешка на анимацията."""
+    mode = lcd._dash_mode
     assert mismatch(lcd.canvas, lcd._dash_frame) is None, "огледалото се е разминало"
-    # Пръстените трябва да са точно реалният кадър. Разлика извън тях е регион, който
-    # BIG_DYN_REGIONS не покрива — предупреждение, не грешка на анимацията.
     rings = Image.new("L", (480, 320), 0)
     for geom in R.RING_GEOM[mode].values():
-        rings = ImageChops.lighter(rings, d._ring_masks(geom)[0])
-        rings = ImageChops.lighter(rings, d._ring_masks(geom)[1])
+        for mask in d._ring_masks(geom):
+            rings = ImageChops.lighter(rings, mask)
     full = Image.new("RGB", (480, 320))
     bad_ring = mismatch(Image.composite(lcd.canvas, full, rings),
                         Image.composite(target, full, rings))
-    assert bad_ring is None, f"пръстен != реалния кадър след тик 2 в {bad_ring}"
+    assert bad_ring is None, f"пръстен != очаквания кадър {what} в {bad_ring}"
     bad = mismatch(lcd.canvas, target)
     if bad:
         print(f"  WARN извън пръстените canvas != реалния кадър в {bad} "
               f"(BIG_DYN_REGIONS[{mode!r}] не го покрива)")
-    return lcd, rec
+
+
+class no_sleep:
+    """Тиковете без чакане (sweep-ът при старт във focus mode иначе спи 1.5 s)."""
+
+    def __enter__(self):
+        self._real = d.time.sleep
+        d.time.sleep = lambda sec: None
+
+    def __exit__(self, *exc):
+        d.time.sleep = self._real
 
 
 def sweep_row(title, tick1, tick2, crop, scale=1):
@@ -305,7 +354,7 @@ def slice2():
         sweep_row("calm 5H 40% -> 65% (скок 25 т.)", t(40, 20, 0.2 * lim),
                   t(65, 20, 0.2 * lim), calm_left, 2),
         sweep_row("calm CTX надолу след /compact (същата сесия) -> 0K",
-                  t(30, 20, 0.40 * lim), t(30, 20, 0), calm_ctx, 2),
+                  t(30, 20, R.FOCUS_CTX_ENTER - 10_000), t(30, 20, 0), calm_ctx, 2),
         sweep_row("влизане във focus 5h: пълен кадър с пръстена на 0, после 0 -> 88%",
                   t(80, 20, 0.2 * lim), t(88, 20, 0.2 * lim), big),
         sweep_row("влизане в ctx focus (същата сесия): CTX от calm стойността -> новата",
@@ -315,8 +364,8 @@ def slice2():
     instants = [
         instant_case("calm 5H 40% -> 45% (под 10 т.)", t(40, 20, 0.2 * lim),
                      t(45, 20, 0.2 * lim)),
-        instant_case("calm CTX скок 30% от LIMIT, ДРУГА сесия", t(30, 20, 0.1 * lim),
-                     t(30, 20, 0.4 * lim, B)),
+        instant_case("calm CTX скок над 10% от LIMIT, ДРУГА сесия", t(30, 20, 0.05 * lim),
+                     t(30, 20, R.FOCUS_CTX_ENTER - 10_000, B)),
         instant_case("влизане в ctx focus от ДРУГА сесия", t(30, 20, 0.1 * lim),
                      t(30, 20, R.FOCUS_CTX_ENTER + 0.02 * lim, B)),
         instant_case("излизане от focus 5h към calm (5H reset 88% -> 0%)",
@@ -324,10 +373,107 @@ def slice2():
         instant_case("mini WK във focus 5h скача 20% -> 60% (mini = instant)",
                      t(88, 20, 0.2 * lim), t(88, 60, 0.2 * lim)),
         instant_case("сесията изчезва (stale) и се връща", t(30, 20, None),
-                     t(30, 20, 0.4 * lim)),
+                     t(30, 20, R.FOCUS_CTX_ENTER - 10_000)),
     ]
     rows.append(text_panel("instant сценарии (тик 2 без sweep)", instants))
     return stack(rows, f"slice2_sweep_{THEME}.png")
+
+
+# --- Срез 3: pulse на върха на CTX дъгата ---
+
+def pulse_row(title, tick1, tick2, crop, scale=1):
+    """Тик 1 + тик 2 (расте над WARN) -> PULSE_PHASES извиквания на animate(), после
+    тик 3 със същите tokens (не расте) -> върхът се връща в нормалния вид."""
+    lcd = FakeLcd()
+    with no_sleep():
+        d.render(lcd, *tick1)
+        d.render(lcd, *tick2)
+    assert lcd._pulse_on, f"{title}: очаквах pulse"
+    usage, snap, session = tick2
+    mode = lcd._dash_mode
+    shots = [(lcd.canvas.copy(), [], d._pulse_glow(lcd._pulse_phase))]
+    for _ in range(d.PULSE_PHASES):
+        lcd._pulse_due = 0.0  # фазата е дошла
+        mark = len(lcd.sent)
+        wait = d.animate(lcd)
+        assert wait is not None and wait >= 0, f"{title}: animate() върна {wait}"
+        glow = d._pulse_glow(lcd._pulse_phase)
+        assert_rings(lcd, R.render_dashboard(usage, snap, 480, 320, profile=_PROFILE,
+                                             session=session, mode=mode, ctx_tip=glow),
+                     f"във фаза {lcd._pulse_phase}")
+        shots.append((lcd.canvas.copy(), lcd.sent[mark:], glow))
+    mark = len(lcd.sent)
+    with no_sleep():
+        d.render(lcd, *tick2)  # тик 3: същите tokens -> не расте -> без pulse
+    assert not lcd._pulse_on and d.animate(lcd) is None, f"{title}: pulse не спря"
+    assert_rings(lcd, R.render_dashboard(usage, snap, 480, 320, profile=_PROFILE,
+                                         session=session, mode=mode), "след спиране")
+    shots.append((lcd.canvas.copy(), [], None))
+
+    x0, y0, x1, y1 = crop
+    tiles, labels, sizes = [], [], []
+    for i, (img, boxes, glow) in enumerate(shots):
+        tile = img.copy()
+        td = ImageDraw.Draw(tile)
+        for b in boxes:
+            td.rectangle([b[0], b[1], b[2] - 1, b[3] - 1], outline=MAGENTA, width=1)
+        tile = tile.crop(crop)
+        if scale != 1:
+            tile = tile.resize(((x1 - x0) * scale, (y1 - y0) * scale), Image.NEAREST)
+        tiles.append(tile)
+        nb = sum(box_bytes(b) for b in boxes)
+        if i == 0:
+            labels.append(["тик 2", f"glow {glow:.2f}", "pulse ON"])
+        elif glow is None:
+            labels.append(["тик 3", "не расте", "нормален връх"])
+        else:
+            sizes.append(nb)
+            labels.append([f"фаза {i}", f"glow {glow:.2f}", f"{len(boxes)} rect, {kb(nb)}"])
+    print(f"{title}: {d.PULSE_PHASES} фази, {min(sizes)}..{max(sizes)} B/фаза, "
+          f"пръстените == очаквания кадър OK, спира OK")
+    period = d.PULSE_PHASES * d.PULSE_PHASE_SEC
+    return strip(tiles, labels, title,
+                 f"{d.PULSE_PHASES}×{d.PULSE_PHASE_SEC * 1000:.0f} ms ≈ {1 / period:.2f} Hz · "
+                 f"розово = пратеното от animate() · {min(sizes) / 1024:.1f}–"
+                 f"{max(sizes) / 1024:.1f} KB/фаза · цвят = статусът на CTX")
+
+
+def no_pulse_case(title, tick1, tick2):
+    lcd = FakeLcd()
+    with no_sleep():
+        d.render(lcd, *tick1)
+        d.render(lcd, *tick2)
+    assert not lcd._pulse_on and d.animate(lcd) is None, f"{title}: неочакван pulse"
+    line = f"без pulse OK — {title}"
+    print(line)
+    return line
+
+
+def slice3():
+    A, B = "preview-a", "preview-b"
+    warn, lim = sc.CTX_WARN, sc.CTX_LIMIT
+    t = lambda p5, pwk, tok, sid=A: (usage_of(p5, pwk), SNAP,  # noqa: E731
+                                     session_of(tok, sid))
+    rows = [
+        pulse_row(f"ctx focus, {(warn + 40_000) // 1000}K -> {(warn + 47_000) // 1000}K "
+                  f"(warn, кехлибар)", t(30, 20, warn + 40_000), t(30, 20, warn + 47_000),
+                  (40, 44, 252, 300)),
+        pulse_row(f"ctx focus, critical {(lim + 5_000) // 1000}K -> "
+                  f"{(lim + 9_000) // 1000}K (червено)",
+                  t(30, 20, lim + 5_000), t(30, 20, lim + 9_000), (40, 44, 252, 300)),
+        pulse_row("focus 5h, CTX mini расте над WARN (×3)", t(88, 20, warn + 40_000),
+                  t(88, 20, warn + 47_000), (395, 60, 455, 120), 3),
+    ]
+    rows.append(text_panel("без pulse (animate() връща None до следващия тик)", [
+        no_pulse_case("расте, но под CTX_WARN", t(30, 20, warn - 30_000),
+                      t(30, 20, warn - 20_000)),
+        no_pulse_case("над WARN, но не расте", t(30, 20, warn + 40_000),
+                      t(30, 20, warn + 40_000)),
+        no_pulse_case("над WARN и пада", t(30, 20, warn + 40_000), t(30, 20, warn + 10_000)),
+        no_pulse_case("над WARN, расте, но ДРУГА сесия", t(30, 20, warn + 40_000),
+                      t(30, 20, warn + 47_000, B)),
+    ]))
+    return stack(rows, f"slice3_pulse_{THEME}.png")
 
 
 if __name__ == "__main__":
@@ -335,3 +481,4 @@ if __name__ == "__main__":
           f"FOCUS_CTX_ENTER={R.FOCUS_CTX_ENTER} theme={THEME}")
     print("wrote", slice1())
     print("wrote", slice2())
+    print("wrote", slice3())

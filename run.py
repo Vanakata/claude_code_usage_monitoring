@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime, timezone
 
 try:
@@ -198,6 +199,26 @@ class TuringDriver:
                     kill_turmo()
                 return
 
+    def animate(self):
+        """Фаза на pulse-а между тиковете. Секунди до следващата или None (няма какво)."""
+        if self.lcd is None or getattr(self.lcd, "_screen_off", False):
+            return None
+        try:
+            wait = self.d.animate(self.lcd)
+        except Exception as exc:  # serial -> reconnect на следващия тик
+            print(f"[run] turing грешка (анимация): {type(exc).__name__}: {str(exc)[:140]}",
+                  file=sys.stderr)
+            # бъг в рендера на pulse-а иначе изглежда като serial срив всеки интервал
+            traceback.print_exc()
+            self._drop()
+            return None
+        if getattr(self.lcd, "_needs_reinit", False):
+            self._drop()
+            print("[run] turing: serial reopen при анимация — reconnect на следващия тик",
+                  file=sys.stderr)
+            return None
+        return wait
+
     def _drop(self):
         try:
             if self.lcd:
@@ -222,6 +243,9 @@ class SmallTvDriver:
         self.push_interval = int(os.environ.get("CLAUDE_USAGE_SMALLTV_INTERVAL", "60"))
         self.last_push_at = 0.0
         self.screen_off = False
+
+    def animate(self):
+        return None  # SmallTV не се анимира (flash, JPEG push)
 
     def tick(self, usage, snap, session) -> None:
         now = time.monotonic()
@@ -280,6 +304,15 @@ def _stale(u) -> bool:
     return age > uc.CACHE_MAX_AGE
 
 
+def _idle_until(deadline: float, drivers) -> None:
+    """Чака до deadline-а (monotonic), като между тиковете дава на driver-ите да
+    анимират (pulse на Turing). Синхронно, без threads — serial-ът не е thread-safe.
+    """
+    while time.monotonic() < deadline:
+        waits = [w for w in (drv.animate() for drv in drivers) if w is not None]
+        time.sleep(max(0.0, min([deadline - time.monotonic()] + waits)))
+
+
 def _loop(drivers) -> int:
     # кеш — на usage грешка (429/мрежа) рисуваме последното добро; при старт се
     # зарежда от диска, за да не виси '--' докато 429-ките отшумят след рестарт
@@ -324,7 +357,7 @@ def _loop(drivers) -> int:
             session = _session()
             for drv in drivers:  # всеки backend независимо; един падне -> другият върви
                 drv.tick(last_usage, snap, session)
-            time.sleep(INTERVAL)
+            _idle_until(time.monotonic() + INTERVAL, drivers)
     except KeyboardInterrupt:
         print("\n[run] спрян")
     return 0

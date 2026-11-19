@@ -11,6 +11,7 @@ Turing (display.py) ползва helper-ите тук + инкрементале
 from __future__ import annotations
 
 import calendar as _calmod
+import math
 import os
 import re
 from datetime import datetime
@@ -426,6 +427,21 @@ def _ctx_mini_pct(tok):
     return (tok / sc.CTX_LIMIT) * 100 if tok is not None else None
 
 
+def _draw_ctx_tip(d, geom, tok: int, glow: float) -> None:
+    """Светещ връх в края на CTX дъгата („горящ фитил"). glow 0..1: 0 = цветът на
+    статуса, 1 = най-ярко (lerp към бяло) и най-голямо петно. Ползва се за pulse-а.
+    """
+    cx, cy, r, th = geom
+    pct = min(100.0, tok / sc.CTX_LIMIT * 100)
+    ang = math.radians(-90 + pct / 100 * 360)
+    rr = r - th / 2  # средата на stroke-а
+    tx, ty = cx + rr * math.cos(ang), cy + rr * math.sin(ang)
+    rad = th * (0.45 + 0.2 * glow)
+    base = _ctx_status_color(sc.status_for(tok))
+    col = tuple(min(255, round(c + (255 - c) * 0.55 * glow)) for c in base)
+    d.ellipse([tx - rad, ty - rad, tx + rad, ty + rad], fill=col)
+
+
 def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """Calm: малки 3 ring-а ляво (5H, WK, CTX) + cost panel дясно.
 
@@ -598,7 +614,7 @@ BIG_DYN_REGIONS = {
 
 def render_dashboard(usage, snap, w: int, h: int,
                      profile=None, session=None, mode=None,
-                     ring_override=None) -> Image.Image:
+                     ring_override=None, ctx_tip=None) -> Image.Image:
     """Dashboard кадър. Big (480x320) има 4 layout-а: calm (mode=None) + focus_5h/wk/ctx.
 
     `mode` се избира от pick_focus_mode(). Тук НЕ пресмятаме — приема mode-а, за да
@@ -608,6 +624,7 @@ def render_dashboard(usage, snap, w: int, h: int,
     `ring_override` ({"5h"|"wk": %, "ctx": tokens}) подменя показаната стойност на
     пръстена — дъга, цвят и число в центъра — за междинните кадри на анимацията.
     Всичко извън пръстена (ETA, аларма, hint-ове) остава по реалните данни. Само big.
+    `ctx_tip` (0..1) рисува светещ връх в края на CTX дъгата — фаза на pulse-а.
     """
     _apply_theme(theme_for_now())
     img = Image.new("RGB", (w, h), DB_BG)
@@ -640,6 +657,8 @@ def render_dashboard(usage, snap, w: int, h: int,
             "ctx": _big_focus_ctx,
         }
         (dispatch.get(mode) or _big_calm)(d, w, h, usage, snap, session, fh, wk, ring)
+        if ctx_tip is not None and ring["ctx"]:
+            _draw_ctx_tip(d, RING_GEOM[mode]["ctx"], ring["ctx"], ctx_tip)
     else:  # 240x240 (SmallTV)
         hh = 30
         d.rectangle([0, 0, w, hh], fill=hdr_fill)

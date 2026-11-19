@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -71,8 +72,9 @@ WIDTH, HEIGHT = 320, 480  # portrait dims; landscape -> 480x320 след SetOrie
 # Използваме ги за инкрементален redraw — пълен кадър само при mode-change,
 # ден/тема/аларма/email промени.
 
-# Запас извън външния ръб на пръстена, който dirty rect маската още хваща.
-_MASK_PAD = 4
+# Запас извън външния ръб на пръстена, който dirty rect маската още хваща. Върхът на
+# pulse-а стига до r+0.15*th; с растеризацията на PIL 4 px изпускаха единични пиксели.
+_MASK_PAD = 5
 
 
 @lru_cache(maxsize=None)
@@ -269,6 +271,8 @@ def connect(port: str = COM_PORT) -> LcdCommRevA:
     lcd._dash_frame = None  # огледало на екрана — база за dirty rects (push_ring_delta)
     lcd._dash_shown = {}    # показаните стойности на пръстените (база за sweep)
     lcd._dash_sid = None    # session_id на показания CTX
+    lcd._pulse_on = False   # върхът на CTX дъгата пулсира (animate() между тиковете)
+    lcd._pulse_phase = 0
     return lcd
 
 
@@ -278,17 +282,12 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     Пълен кадър се рисува при connect, смяна на ден/тема/аларма/email и **смяна
     на focus mode** (calm↔5h/wk/ctx). Иначе — само динамичните региони за
     активния mode (render_mod.BIG_DYN_REGIONS[mode]). След кадъра пръстен, който
-    е скочил (виж _plan_sweeps), „дотичва" до новата стойност (_sweep).
+    е скочил (виж _plan_sweeps), „дотичва" до новата стойност (_sweep). Pulse-ът
+    на върха на CTX дъгата се решава тук, а фазите му между тиковете рисува animate().
     """
     profile = pc.get_profile()
     prev_mode = getattr(lcd, "_dash_mode", None)
     mode = render_mod.pick_focus_mode(usage, session, prev_mode)
-
-    def frame_at(ring_override=None):
-        return render_mod.render_dashboard(usage, snap, 480, 320, profile=profile,
-                                           session=session, mode=mode,
-                                           ring_override=ring_override)
-
     today = date.today()
     theme = render_mod.theme_for_now()  # смяна на тема (ден/нощ) -> пълен redraw
     alarm_now = bool(render_mod.alarm_breaches(usage))  # аларма -> рамка/червен header
@@ -305,9 +304,20 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
                  or alarm_now or getattr(lcd, "_dash_alarm", False) != alarm_now
                  or getattr(lcd, "_dash_email", "init") != email
                  or prev_mode != mode)
-    plan = _plan_sweeps(prev_mode, mode, need_full,
-                        {} if fresh else getattr(lcd, "_dash_shown", {}),
-                        None if fresh else getattr(lcd, "_dash_sid", None), real, sid)
+    shown = {} if fresh else getattr(lcd, "_dash_shown", {})
+    prev_sid = None if fresh else getattr(lcd, "_dash_sid", None)
+    plan = _plan_sweeps(prev_mode, mode, need_full, shown, prev_sid, real, sid)
+    pulse = _pulse_wanted(shown.get("ctx"), prev_sid, real["ctx"], sid)
+    # пулсът продължава от фазата, на която е, за да не мигне върхът на тика
+    if pulse and not getattr(lcd, "_pulse_on", False):
+        lcd._pulse_phase = 0
+    tip = _pulse_glow(lcd._pulse_phase) if pulse else None
+
+    def frame_at(ring_override=None, ctx_tip=tip):
+        return render_mod.render_dashboard(usage, snap, 480, 320, profile=profile,
+                                           session=session, mode=mode,
+                                           ring_override=ring_override, ctx_tip=ctx_tip)
+
     # кадърът на тика държи анимираните пръстени на началната стойност на sweep-а
     frame = frame_at({k: frm for k, (frm, _) in plan.items()})
     if need_full:
@@ -328,10 +338,49 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
         _sweep(lcd, frame_at, mode, plan)
     lcd._dash_shown = real
     lcd._dash_sid = sid
+    lcd._pulse_on = pulse
+    lcd._pulse_frame_at = frame_at
+    lcd._pulse_due = time.monotonic() + PULSE_PHASE_SEC
 
 
 def _fmt_ring(key: str, value) -> str:
     return f"{value // 1000}K" if key == "ctx" else f"{value:.0f}%"
+
+
+# --- Pulse: върхът на CTX дъгата свети, докато контекстът расте над WARN ---
+PULSE_PHASES = 6
+PULSE_PHASE_SEC = 0.24  # 6 x 0.24 s ≈ 0.7 Hz
+
+
+def _pulse_wanted(prev_tok, prev_sid, tok, sid) -> bool:
+    return (tok is not None and prev_tok is not None and tok >= sc.CTX_WARN
+            and sid is not None and sid == prev_sid and tok > prev_tok)
+
+
+def _pulse_glow(phase: int) -> float:
+    return 0.5 + 0.5 * math.cos(2 * math.pi * (phase % PULSE_PHASES) / PULSE_PHASES)
+
+
+def animate(lcd) -> float | None:
+    """Следващата фаза на pulse-а между тиковете (run._idle_until я вика).
+
+    Праща само dirty rect-а на върха (~1 KB). Връща след колко секунди да се
+    извика пак, или None — няма какво да се анимира до следващия тик. При смяна на
+    темата чака тика (той прави пълен кадър), за да не излезе пръстен в другата тема.
+    """
+    if not getattr(lcd, "_pulse_on", False):
+        return None
+    if render_mod.theme_for_now() != getattr(lcd, "_dash_theme", None):
+        return None
+    now = time.monotonic()
+    if now < lcd._pulse_due:
+        return lcd._pulse_due - now
+    lcd._pulse_phase = (lcd._pulse_phase + 1) % PULSE_PHASES
+    frame = lcd._pulse_frame_at(ctx_tip=_pulse_glow(lcd._pulse_phase))
+    push_ring_delta(lcd, frame, lcd._dash_mode, ["ctx"])
+    # закъснели ли сме (SmallTV push в `both`, бавен serial) — без поредица наваксващи кадри
+    lcd._pulse_due = max(lcd._pulse_due + PULSE_PHASE_SEC, now + PULSE_PHASE_SEC / 2)
+    return max(0.0, lcd._pulse_due - time.monotonic())
 
 
 def render_once() -> int:
