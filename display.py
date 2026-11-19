@@ -32,6 +32,7 @@ sys.path.insert(0, LIB_DIR)
 from library.lcd.lcd_comm_rev_a import LcdCommRevA, Orientation, SubRevision  # noqa: E402
 
 import ccusage_client as cc  # noqa: E402
+import session_client as sc  # noqa: E402
 import usage_client as uc  # noqa: E402
 import profile_client as pc  # noqa: E402  — email/org (header overlay)
 import render as render_mod  # noqa: E402  — dashboard renderer (споделен; alias, че да не се сблъска с функцията render())
@@ -138,6 +139,80 @@ def push_ring_delta(lcd, frame: Image.Image, mode, keys) -> list:
     return boxes
 
 
+# --- Sweep: пръстенът „дотичва" от старата до новата стойност ---
+SWEEP_STEPS = 6
+SWEEP_STEP_SEC = 0.25
+SWEEP_MIN_DELTA = 10.0  # % от пръстена; за CTX — 10% от CTX_LIMIT
+# Пръстени със sweep по mode. Mini gauges (r=24) във focus mode-овете остават instant.
+_SWEEP_KEYS = {None: ("5h", "wk", "ctx"), "5h": ("5h",), "wk": ("wk",), "ctx": ("ctx",)}
+
+
+def _ring_pct(key: str, value) -> float:
+    return value / sc.CTX_LIMIT * 100 if key == "ctx" else value
+
+
+def _plan_sweeps(prev_mode, mode, need_full: bool, shown: dict, prev_sid,
+                 real: dict, sid) -> dict:
+    """{ключ: (от, до)} — кои пръстени да „дотичат" този тик. Празен = instant.
+
+    - влизане във focus 5h/wk: големият пръстен тръгва от 0;
+    - влизане в ctx focus: CTX тръгва от показаното досега (calm пръстен или mini);
+    - иначе, без пълен кадър: скок >= SWEEP_MIN_DELTA от показаното (и надолу).
+    CTX анимира само в същата сесия: друг session_id е друг контекст, не движение.
+    Пълен кадър извън влизане във focus (ден/тема/аларма/email/събуждане) е instant.
+    """
+    plan = {}
+    entered = prev_mode != mode
+    for key in _SWEEP_KEYS[mode]:
+        to = real[key]
+        if to is None:
+            continue
+        old = shown.get(key)
+        same_session = key != "ctx" or (sid is not None and sid == prev_sid)
+        if entered and key == mode and mode in ("5h", "wk"):
+            frm = 0.0
+        elif entered and key == "ctx" and mode == "ctx":
+            if old is None or not same_session:
+                continue
+            frm = old
+        elif need_full or old is None or not same_session:
+            continue
+        elif abs(_ring_pct(key, to) - _ring_pct(key, old)) < SWEEP_MIN_DELTA:
+            continue
+        else:
+            frm = old
+        if frm != to:
+            plan[key] = (frm, to)
+    return plan
+
+
+def _ease_out_quad(t: float) -> float:
+    return 1 - (1 - t) ** 2
+
+
+def _sweep(lcd, frame_at, mode, plan: dict) -> None:
+    """SWEEP_STEPS кадъра през SWEEP_STEP_SEC; праща само dirty rect-овете на пръстените.
+
+    Блокира тика ~1.5 s — синхронно, serial-ът не е thread-safe. Последната стъпка е
+    точно целевата стойност, така че огледалото завършва равно на реалния кадър.
+    """
+    t0 = time.monotonic()
+    for i in range(1, SWEEP_STEPS + 1):
+        if getattr(lcd, "_needs_reinit", False):
+            return  # serial reopen (в тика или в предна стъпка) — run.py прави reconnect
+        e = _ease_out_quad(i / SWEEP_STEPS)
+        override = {}
+        for key, (frm, to) in plan.items():
+            v = to if i == SWEEP_STEPS else frm + (to - frm) * e
+            override[key] = int(round(v)) if key == "ctx" else v
+        delay = t0 + i * SWEEP_STEP_SEC - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        if render_mod.theme_for_now() != lcd._dash_theme:
+            return  # темата се обърна насред sweep-а — следващият тик прави пълен кадър
+        push_ring_delta(lcd, frame_at(override), mode, plan)
+
+
 def _resilient_write_line(self, line: bytes) -> None:
     """WriteLine с reopen+resend (като оригинала) НО маркира за пълен re-init.
 
@@ -192,6 +267,8 @@ def connect(port: str = COM_PORT) -> LcdCommRevA:
     lcd._dash_day = None
     lcd._dash_mode = None   # focus mode state (None=calm | "5h" | "wk" | "ctx")
     lcd._dash_frame = None  # огледало на екрана — база за dirty rects (push_ring_delta)
+    lcd._dash_shown = {}    # показаните стойности на пръстените (база за sweep)
+    lcd._dash_sid = None    # session_id на показания CTX
     return lcd
 
 
@@ -200,25 +277,39 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
 
     Пълен кадър се рисува при connect, смяна на ден/тема/аларма/email и **смяна
     на focus mode** (calm↔5h/wk/ctx). Иначе — само динамичните региони за
-    активния mode (render_mod.BIG_DYN_REGIONS[mode]).
+    активния mode (render_mod.BIG_DYN_REGIONS[mode]). След кадъра пръстен, който
+    е скочил (виж _plan_sweeps), „дотичва" до новата стойност (_sweep).
     """
     profile = pc.get_profile()
     prev_mode = getattr(lcd, "_dash_mode", None)
     mode = render_mod.pick_focus_mode(usage, session, prev_mode)
-    frame = render_mod.render_dashboard(usage, snap, 480, 320,
-                                        profile=profile, session=session, mode=mode)
+
+    def frame_at(ring_override=None):
+        return render_mod.render_dashboard(usage, snap, 480, 320, profile=profile,
+                                           session=session, mode=mode,
+                                           ring_override=ring_override)
+
     today = date.today()
     theme = render_mod.theme_for_now()  # смяна на тема (ден/нощ) -> пълен redraw
     alarm_now = bool(render_mod.alarm_breaches(usage))  # аларма -> рамка/червен header
     # email + mismatch флаг са в header-а (статичен регион) -> смяна на акаунта ИЛИ
     # поява/изчезване на разминаването (червено "!") иска пълен redraw
     email = (profile.email, bool(profile.mismatch_email)) if profile else None
-    need_full = (not getattr(lcd, "_dash_base", False)
+    # connect или събуждане от screensaver -> показаното досега не важи (няма sweep)
+    fresh = not getattr(lcd, "_dash_base", False)
+    real = render_mod.ring_values(usage, session)
+    sid = session.session_id if session else None
+    need_full = (fresh
                  or getattr(lcd, "_dash_day", None) != today
                  or getattr(lcd, "_dash_theme", "init") != theme
                  or alarm_now or getattr(lcd, "_dash_alarm", False) != alarm_now
                  or getattr(lcd, "_dash_email", "init") != email
                  or prev_mode != mode)
+    plan = _plan_sweeps(prev_mode, mode, need_full,
+                        {} if fresh else getattr(lcd, "_dash_shown", {}),
+                        None if fresh else getattr(lcd, "_dash_sid", None), real, sid)
+    # кадърът на тика държи анимираните пръстени на началната стойност на sweep-а
+    frame = frame_at({k: frm for k, (frm, _) in plan.items()})
     if need_full:
         lcd.DisplayPILImage(frame, 0, 0)   # пълен кадър
         lcd._dash_frame = frame
@@ -231,6 +322,16 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     else:
         for box in render_mod.BIG_DYN_REGIONS.get(mode, []):
             _push(lcd, frame, box)
+    if plan:
+        print("[display] sweep " + ", ".join(
+            f"{k} {_fmt_ring(k, a)}→{_fmt_ring(k, b)}" for k, (a, b) in plan.items()))
+        _sweep(lcd, frame_at, mode, plan)
+    lcd._dash_shown = real
+    lcd._dash_sid = sid
+
+
+def _fmt_ring(key: str, value) -> str:
+    return f"{value // 1000}K" if key == "ctx" else f"{value:.0f}%"
 
 
 def render_once() -> int:

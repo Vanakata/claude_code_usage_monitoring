@@ -175,7 +175,163 @@ def slice1():
     return stack(rows, f"slice1_dirty_rects_{THEME}.png")
 
 
+# --- Срез 2: sweep — два тика през истинския display.render ---
+
+class _Recorder:
+    """Подменя time.sleep в display: преди всяка sweep стъпка снима canvas-а."""
+
+    def __init__(self, lcd):
+        self.lcd = lcd
+        self.shots = []      # (canvas след предишната стъпка, box-ове пратени в нея)
+        self.sleeps = []
+        self._mark = 0
+
+    def sleep(self, sec):
+        self.sleeps.append(sec)
+        self.snap()
+
+    def snap(self):
+        self.shots.append((self.lcd.canvas.copy(), self.lcd.sent[self._mark:]))
+        self._mark = len(self.lcd.sent)
+
+
+def two_ticks(tick1, tick2):
+    """Тик 1 (база) и тик 2 (тригерът). Връща (lcd, recorder, mode2)."""
+    lcd = FakeLcd()
+    d.render(lcd, *tick1)
+    lcd.sent.clear()
+    rec = _Recorder(lcd)
+    real_sleep = d.time.sleep
+    d.time.sleep = rec.sleep
+    try:
+        d.render(lcd, *tick2)
+    finally:
+        d.time.sleep = real_sleep
+    rec.snap()  # след последната стъпка
+    mode = lcd._dash_mode
+    target = R.render_dashboard(tick2[0], tick2[1], 480, 320, profile=_PROFILE,
+                                session=tick2[2], mode=mode)
+    assert mismatch(lcd.canvas, lcd._dash_frame) is None, "огледалото се е разминало"
+    # Пръстените трябва да са точно реалният кадър. Разлика извън тях е регион, който
+    # BIG_DYN_REGIONS не покрива — предупреждение, не грешка на анимацията.
+    rings = Image.new("L", (480, 320), 0)
+    for geom in R.RING_GEOM[mode].values():
+        rings = ImageChops.lighter(rings, d._ring_masks(geom)[0])
+        rings = ImageChops.lighter(rings, d._ring_masks(geom)[1])
+    full = Image.new("RGB", (480, 320))
+    bad_ring = mismatch(Image.composite(lcd.canvas, full, rings),
+                        Image.composite(target, full, rings))
+    assert bad_ring is None, f"пръстен != реалния кадър след тик 2 в {bad_ring}"
+    bad = mismatch(lcd.canvas, target)
+    if bad:
+        print(f"  WARN извън пръстените canvas != реалния кадър в {bad} "
+              f"(BIG_DYN_REGIONS[{mode!r}] не го покрива)")
+    return lcd, rec
+
+
+def sweep_row(title, tick1, tick2, crop, scale=1):
+    lcd, rec = two_ticks(tick1, tick2)
+    steps = len(rec.sleeps)
+    assert steps == d.SWEEP_STEPS, f"{title}: очаквах sweep, стъпки={steps}"
+    frames, labels, total = [], [], 0
+    x0, y0, x1, y1 = crop
+    for i, (img, boxes) in enumerate(rec.shots):
+        tile = img.copy()
+        td = ImageDraw.Draw(tile)
+        if i:
+            for b in boxes:
+                td.rectangle([b[0], b[1], b[2] - 1, b[3] - 1], outline=MAGENTA, width=2)
+        tile = tile.crop(crop)
+        if scale != 1:
+            tile = tile.resize(((x1 - x0) * scale, (y1 - y0) * scale), Image.NEAREST)
+        frames.append(tile)
+        nb = sum(box_bytes(b) for b in boxes)
+        if i == 0:
+            labels.append(["тик 2", "начален кадър", f"{kb(nb)}"])
+        else:
+            total += nb
+            labels.append([f"стъпка {i}/{steps}", f"{len(boxes)} rect, {kb(nb)}",
+                           f"~{nb / 77_000 * 1000:.0f} ms @77KB/s"])
+    print(f"{title}: sweep {steps} стъпки, общо {total} B, пръстените == реалния кадър OK")
+    return strip(frames, labels, title,
+                 f"{steps}×{d.SWEEP_STEP_SEC * 1000:.0f} ms, quad ease-out · розово = "
+                 f"пратеното в стъпката · sweep общо {kb(total)} · след тика пръстените = "
+                 f"реалния кадър пиксел по пиксел")
+
+
+def strip(tiles, labels, title, subtitle):
+    gap, top, foot = 10, 54, 58
+    tw, th = tiles[0].size
+    out = Image.new("RGB", (len(tiles) * tw + (len(tiles) + 1) * gap, top + th + foot),
+                    (250, 250, 252))
+    dr = ImageDraw.Draw(out)
+    dr.text((gap, 8), title, font=font(18, True), fill=(20, 24, 34))
+    dr.text((gap, 32), subtitle, font=font(12), fill=(90, 98, 112))
+    for i, (tile, lines) in enumerate(zip(tiles, labels)):
+        px = gap + i * (tw + gap)
+        out.paste(tile, (px, top))
+        for j, line in enumerate(lines):
+            dr.text((px + 2, top + th + 4 + j * 16), line, font=font(12, j == 0),
+                    fill=(20, 24, 34) if j == 0 else (90, 98, 112))
+    return out
+
+
+def instant_case(title, tick1, tick2):
+    lcd, rec = two_ticks(tick1, tick2)
+    assert not rec.sleeps, f"{title}: очаквах instant, има {len(rec.sleeps)} стъпки"
+    line = f"instant OK — {title}: {len(lcd.sent)} DisplayPILImage, без sweep"
+    print(line)
+    return line
+
+
+def text_panel(title, lines):
+    out = Image.new("RGB", (1200, 46 + 18 * len(lines)), (250, 250, 252))
+    dr = ImageDraw.Draw(out)
+    dr.text((10, 8), title, font=font(18, True), fill=(20, 24, 34))
+    for i, line in enumerate(lines):
+        dr.text((10, 38 + 18 * i), line, font=font(13), fill=(20, 24, 34))
+    return out
+
+
+def slice2():
+    lim = sc.CTX_LIMIT
+    A, B = "preview-a", "preview-b"
+    calm_left = (20, 50, 260, 200)
+    big = (40, 44, 252, 300)
+    calm_ctx = (78, 186, 202, 302)
+    t = lambda p5, pwk, tok, sid=A: (usage_of(p5, pwk), SNAP,  # noqa: E731
+                                     session_of(tok, sid) if tok is not None else None)
+    rows = [
+        sweep_row("calm 5H 40% -> 65% (скок 25 т.)", t(40, 20, 0.2 * lim),
+                  t(65, 20, 0.2 * lim), calm_left, 2),
+        sweep_row("calm CTX надолу след /compact (същата сесия) -> 0K",
+                  t(30, 20, 0.40 * lim), t(30, 20, 0), calm_ctx, 2),
+        sweep_row("влизане във focus 5h: пълен кадър с пръстена на 0, после 0 -> 88%",
+                  t(80, 20, 0.2 * lim), t(88, 20, 0.2 * lim), big),
+        sweep_row("влизане в ctx focus (същата сесия): CTX от calm стойността -> новата",
+                  t(30, 20, R.FOCUS_CTX_ENTER - 0.06 * lim),
+                  t(30, 20, R.FOCUS_CTX_ENTER + 0.02 * lim), big),
+    ]
+    instants = [
+        instant_case("calm 5H 40% -> 45% (под 10 т.)", t(40, 20, 0.2 * lim),
+                     t(45, 20, 0.2 * lim)),
+        instant_case("calm CTX скок 30% от LIMIT, ДРУГА сесия", t(30, 20, 0.1 * lim),
+                     t(30, 20, 0.4 * lim, B)),
+        instant_case("влизане в ctx focus от ДРУГА сесия", t(30, 20, 0.1 * lim),
+                     t(30, 20, R.FOCUS_CTX_ENTER + 0.02 * lim, B)),
+        instant_case("излизане от focus 5h към calm (5H reset 88% -> 0%)",
+                     t(88, 20, 0.2 * lim), t(0, 20, 0.2 * lim)),
+        instant_case("mini WK във focus 5h скача 20% -> 60% (mini = instant)",
+                     t(88, 20, 0.2 * lim), t(88, 60, 0.2 * lim)),
+        instant_case("сесията изчезва (stale) и се връща", t(30, 20, None),
+                     t(30, 20, 0.4 * lim)),
+    ]
+    rows.append(text_panel("instant сценарии (тик 2 без sweep)", instants))
+    return stack(rows, f"slice2_sweep_{THEME}.png")
+
+
 if __name__ == "__main__":
     print(f"CTX_WARN={sc.CTX_WARN} CTX_LIMIT={sc.CTX_LIMIT} "
           f"FOCUS_CTX_ENTER={R.FOCUS_CTX_ENTER} theme={THEME}")
     print("wrote", slice1())
+    print("wrote", slice2())

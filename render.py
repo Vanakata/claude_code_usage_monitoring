@@ -405,6 +405,15 @@ RING_GEOM = {
 }
 
 
+def ring_values(usage, session) -> dict:
+    """Реалните стойности на пръстените: {"5h"|"wk": %, "ctx": tokens}; None = няма данни."""
+    fh = usage.five_hour if usage else None
+    wk = usage.seven_day if usage else None
+    return {"5h": fh.utilization if fh else None,
+            "wk": wk.utilization if wk else None,
+            "ctx": session.tokens if session else None}
+
+
 def _ctx_ring_look(tok):
     """(pct, цвят, център) на CTX пръстен по tokens. None -> празен пръстен и „—"."""
     if tok is None:
@@ -623,7 +632,7 @@ def render_dashboard(usage, snap, w: int, h: int,
 
     if big:
         _draw_big_header(d, w, 44, hdr_fill, alarm, breaches, models, profile)
-        ring = {"5h": fhp, "wk": wkp, "ctx": session.tokens if session else None}
+        ring = ring_values(usage, session)
         ring.update(ring_override or {})
         dispatch = {
             "5h": _big_focus_5h,
