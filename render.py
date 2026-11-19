@@ -132,6 +132,47 @@ def theme_for_now() -> str:
 
 ALARM_PCT = int(os.environ.get("CLAUDE_USAGE_ALARM_PCT", "95"))  # праг за аларма
 
+# --- Focus mode thresholds (hysteresis — enter > exit за да не мига при осцилация) ---
+# Когато метрика прекоси ENTER, Turing сменя на focus layout за тая метрика.
+# Остава там докато не падне под EXIT. Приоритет: 5H > CTX > WK (5H е най-критичен
+# → ratelimit = работа спира; CTX е бавен → recoverable с /compact; WK е дълъг хоризонт).
+FOCUS_5H_ENTER = int(os.environ.get("CLAUDE_USAGE_FOCUS_5H_ENTER", "85"))
+FOCUS_5H_EXIT = int(os.environ.get("CLAUDE_USAGE_FOCUS_5H_EXIT", "80"))
+FOCUS_WK_ENTER = int(os.environ.get("CLAUDE_USAGE_FOCUS_WK_ENTER", "85"))
+FOCUS_WK_EXIT = int(os.environ.get("CLAUDE_USAGE_FOCUS_WK_EXIT", "80"))
+# Focus ENTER/EXIT дериват от sc.CTX_WARN (което идва от hook-калибрацията).
+# Default: ENTER е 50K под WARN (вижда се още преди hook-ът да проговори),
+# EXIT е още 50K по-ниско за hysteresis buffer. Env override-ват директно.
+FOCUS_CTX_ENTER = int(os.environ.get("CLAUDE_USAGE_FOCUS_CTX_ENTER", "0")) \
+                  or max(50_000, sc.CTX_WARN - 50_000)
+FOCUS_CTX_EXIT = int(os.environ.get("CLAUDE_USAGE_FOCUS_CTX_EXIT", "0")) \
+                 or max(30_000, sc.CTX_WARN - 100_000)
+
+
+def pick_focus_mode(usage, session, prev_mode):
+    """Hysteresis избор на focus mode. Връща "5h" | "wk" | "ctx" | None (calm).
+
+    Приоритет при няколко active: 5H > CTX > WK. Hysteresis: enter над ENTER,
+    стои докато падне под EXIT. prev_mode се ползва за exit-прага (ако вече си в
+    тоя mode, EXIT е активен; иначе ENTER).
+    """
+    fh = usage.five_hour.utilization if (usage and usage.five_hour) else None
+    wk = usage.seven_day.utilization if (usage and usage.seven_day) else None
+    ctx = session.tokens if session else None
+
+    def _hits(val, enter, exit_, is_prev):
+        if val is None:
+            return False
+        return val >= (exit_ if is_prev else enter)
+
+    if _hits(fh, FOCUS_5H_ENTER, FOCUS_5H_EXIT, prev_mode == "5h"):
+        return "5h"
+    if _hits(ctx, FOCUS_CTX_ENTER, FOCUS_CTX_EXIT, prev_mode == "ctx"):
+        return "ctx"
+    if _hits(wk, FOCUS_WK_ENTER, FOCUS_WK_EXIT, prev_mode == "wk"):
+        return "wk"
+    return None
+
 
 def alarm_breaches(usage):
     """Списък с пробитите прозорци, напр. ['5H 98%', 'WK 96%']. Празен -> няма аларма."""
@@ -219,12 +260,319 @@ def _ctx_status_color(status) -> tuple:
     return MUTED
 
 
-def render_dashboard(usage, snap, w: int, h: int, profile=None, session=None) -> Image.Image:
-    """Dashboard кадър (радиални %-пръстени). Тема по часа (light денем / dark вечер).
+def _elapsed_min(window, window_total_min: float):
+    """Минути от началото на прозореца до now. Clipнато в [1, total_min]."""
+    if window is None or window.resets_at is None:
+        return None
+    rem_min = window.remaining().total_seconds() / 60.0
+    return max(1.0, min(window_total_min, window_total_min - rem_min))
 
-    `session` (session_client.SessionCtx | None) заменя дясната карта с CTX панел
-    (Turing big layout). При None → показва '--' + празен bar. SmallTV branch-ът го
-    игнорира (по design показва само пръстени).
+
+def _eta_min_to_pct(window, window_total_min: float, target: float):
+    """Линейна прогноза: минути до target% на база текущия %/elapsed. None при безсмислен ETA.
+
+    Формулата приема константен burn — груба, но полезна за „кога ще цъкне алармата".
+    """
+    if window is None:
+        return None
+    pct = window.utilization
+    if pct >= target:
+        return 0
+    el = _elapsed_min(window, window_total_min)
+    if el is None:
+        return None
+    burn_per_min = pct / el
+    if burn_per_min <= 0:
+        return None
+    return int(round((target - pct) / burn_per_min))
+
+
+def _fmt_eta_short(mins):
+    if mins is None:
+        return "—"
+    if mins <= 0:
+        return "now"
+    if mins < 60:
+        return f"{mins}m"
+    return f"{mins // 60}h {mins % 60}m"
+
+
+def _draw_big_header(d, w: int, hh: int, hdr_fill, alarm: bool, breaches,
+                     models, profile) -> None:
+    """Общ header за всички big modes (calm + focus)."""
+    d.rectangle([0, 0, w, hh], fill=hdr_fill)
+    if alarm:
+        _warn_tri(d, 24, hh // 2, 10)
+        d.text((44, hh // 2), "LIMIT  " + "  ".join(breaches),
+               font=_font(FONT_BOLD, 18), fill=(255, 255, 255), anchor="lm")
+        d.text((w - 14, hh // 2), model_label(models),
+               font=_font(FONT_BOLD, 15), fill=(255, 235, 235), anchor="rm")
+        return
+    d.text((16, hh // 2), "CLAUDE USAGE",
+           font=_font(FONT_BOLD, 20), fill=HEADER_TXT, anchor="lm")
+    if profile and profile.email:
+        d.text((w // 2, hh // 2), model_label(models),
+               font=_font(FONT_BOLD, 16), fill=DB_AMBER, anchor="mm")
+        d.text((w - 14, hh // 2),
+               ("! " if profile.mismatch_email else "") + profile.email,
+               font=_font(FONT_REG, 13),
+               fill=L_RED if profile.mismatch_email else HEADER_TXT, anchor="rm")
+    else:
+        d.text((w - 14, hh // 2), model_label(models),
+               font=_font(FONT_BOLD, 16), fill=DB_AMBER, anchor="rm")
+
+
+def _draw_big_ring(d, cx: int, cy: int, r: int, th: int, pct, color,
+                   center_text: str, center_size: int, center_color=None) -> None:
+    """Голям gauge за focus mode: track + colored arc + свободно център-текст.
+
+    Центърът НЕ е задължително „%" (CTX показва „227K"). Шрифт/цвят параметрични.
+    """
+    box = [cx - r, cy - r, cx + r, cy + r]
+    d.arc(box, 0, 360, fill=RING_TRACK, width=th)
+    if pct is not None and pct > 0:
+        d.arc(box, -90, -90 + min(100.0, pct) / 100.0 * 360.0,
+              fill=color, width=th)
+    d.text((cx, cy), center_text, font=_font(FONT_BOLD, center_size),
+           fill=center_color or TXT, anchor="mm")
+
+
+def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct,
+                     label: str, sub: str) -> None:
+    """Side-bar gauge за focus mode (small WK/CTX в 5H focus и т.н.)."""
+    draw_ring(d, cx, cy, r, th, pct, pct_size=14)
+    d.text((cx, cy + r + 8), label, font=_font(FONT_BOLD, 11), fill=TXT, anchor="ma")
+    if sub:
+        d.text((cx, cy + r + 22), sub, font=_font(FONT_REG, 10), fill=MUTED, anchor="ma")
+
+
+def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
+    """Right-side cost card: burn / block → проекция / today / week. Общ за focus modes."""
+    d.rounded_rectangle([x0, y0, x1, y1], radius=10, fill=CARD)
+    pad = 10
+
+    block = snap.block if snap else None
+    daily = snap.daily if snap else None
+    burn = block.burn_cost_per_hour if block else None
+    block_cost = block.cost_usd if block else None
+    block_proj = block.projected_cost if block else None
+    today = daily.today_cost if daily else None
+    week = daily.week_cost if daily else None
+
+    y = y0 + 22
+    d.text((x0 + pad, y), "BURN", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
+    burn_s = f"${burn:.0f}/h" if burn is not None else "—"
+    d.text((x1 - pad, y), burn_s, font=_font(FONT_BOLD, 18), fill=TXT, anchor="rm")
+    y += 32
+
+    d.text((x0 + pad, y), "BLOCK", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
+    block_s = f"${block_cost:.0f}" if block_cost is not None else "—"
+    d.text((x1 - pad, y), block_s, font=_font(FONT_BOLD, 16), fill=TXT, anchor="rm")
+    y += 20
+    if block_proj is not None:
+        d.text((x0 + pad, y), "→ proj", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
+        # червено ако прогнозата надхвърли $200 (daily cap-а на Max x20 за месец)
+        proj_col = DB_RED if block_proj > 200 else TXT
+        d.text((x1 - pad, y), f"${block_proj:.0f}",
+               font=_font(FONT_BOLD, 14), fill=proj_col, anchor="rm")
+    y += 28
+
+    d.line([x0 + pad, y, x1 - pad, y], fill=RING_TRACK, width=1)
+    y += 10
+
+    d.text((x0 + pad, y), "today", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
+    d.text((x1 - pad, y), f"${today:.0f}" if today is not None else "—",
+           font=_font(FONT_BOLD, 14), fill=TXT, anchor="rm")
+    y += 22
+    d.text((x0 + pad, y), "week", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
+    d.text((x1 - pad, y), f"${week:.0f}" if week is not None else "—",
+           font=_font(FONT_BOLD, 14), fill=TXT, anchor="rm")
+
+
+# --- Layout-ове (big = Turing 480x320) ---
+
+def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, fhp, wkp) -> None:
+    """Calm: малки 3 ring-а ляво (5H, WK, CTX) + cost panel дясно.
+
+    Без календар — WK reset е и без това в subtext-а на WK ring-а.
+    """
+    # 5H ring (top-left)
+    draw_ring(d, 75, 110, 40, 10, fhp, pct_size=20)
+    d.text((75, 160), "5H", font=_font(FONT_BOLD, 14), fill=TXT, anchor="ma")
+    d.text((75, 178), uc._fmt_delta(fh.remaining()) if fh else "—",
+           font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
+
+    # WK ring (top-right of left col)
+    draw_ring(d, 200, 110, 40, 10, wkp, pct_size=20)
+    d.text((200, 160), "WK", font=_font(FONT_BOLD, 14), fill=TXT, anchor="ma")
+    d.text((200, 178), uc._fmt_delta(wk.remaining()) if wk else "—",
+           font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
+
+    # CTX ring (bottom, по-голям — гледа се най-често)
+    tok = session.tokens if session else None
+    ctx_status = sc.status_for(tok) if tok is not None else None
+    ctx_col = _ctx_status_color(ctx_status)
+    ctx_pct = (tok / sc.CTX_LIMIT) * 100 if tok is not None else None
+    ctx_val = f"{tok // 1000}K" if tok is not None else "—"
+    _draw_big_ring(d, 140, 245, 52, 12,
+                   min(100.0, ctx_pct) if ctx_pct is not None else None,
+                   ctx_col, ctx_val, 24, ctx_col)
+    slug = sc.display_slug(session.project_slug) if session else "no session"
+    d.text((140, 305), slug[:22], font=_font(FONT_BOLD, 11), fill=MUTED, anchor="ma")
+
+    # Right side: cost panel
+    _draw_cost_panel(d, 300, 52, w - 10, h - 8, snap)
+
+
+def _big_focus_rate(d, w: int, h: int, window, win_pct, label: str,
+                    window_total_min: float, snap, mini_rings) -> None:
+    """Общ layout за focus_5h и focus_wk. `mini_rings` = списък (cx,cy,pct,label,sub).
+
+    Голяма дъга ляво-център, ETA/reset отдолу, side bar с mini gauges + cost panel.
+    """
+    # Голям ring (ляво-център)
+    color = _ring_color(win_pct)
+    pct_s = f"{win_pct:.0f}%" if win_pct is not None else "—"
+    _draw_big_ring(d, 145, 180, 95, 20, win_pct, color, pct_s, 54)
+    d.text((145, 55), label, font=_font(FONT_BOLD, 16), fill=MUTED, anchor="ma")
+
+    # Info ред 1: reset at HH:MM / in Xh Ym
+    y = 270
+    if window and window.resets_at:
+        reset_local = window.resets_at.astimezone()
+        reset_s = reset_local.strftime("%H:%M")
+        rem_s = uc._fmt_delta(window.remaining())
+        d.text((145, y), f"reset {reset_s}  ·  in {rem_s}",
+               font=_font(FONT_REG, 12), fill=MUTED, anchor="ma")
+    else:
+        d.text((145, y), "— no reset data —",
+               font=_font(FONT_REG, 12), fill=MUTED, anchor="ma")
+
+    # Info ред 2: ETA до ALARM_PCT (95% по default)
+    eta = _eta_min_to_pct(window, window_total_min, ALARM_PCT)
+    y += 18
+    if win_pct is not None and win_pct >= ALARM_PCT:
+        eta_s = "ALARM ACTIVE"
+        eta_col = DB_RED
+    elif eta is None:
+        eta_s = "ETA: —"
+        eta_col = MUTED
+    else:
+        eta_s = f"ETA {ALARM_PCT}%  in {_fmt_eta_short(eta)}"
+        # ETA < 30 мин → червен цвят (ще гръмне скоро)
+        eta_col = DB_RED if eta < 30 else DB_AMBER if eta < 120 else MUTED
+    d.text((145, y), eta_s, font=_font(FONT_BOLD, 13), fill=eta_col, anchor="ma")
+
+    # Right side: mini gauges + cost panel (cost long-term, gauges short)
+    rx0 = 300
+    rx1 = w - 10
+    # 2 малки gauges горе
+    for cx, cy, pct, lab, sub in mini_rings:
+        _draw_mini_gauge(d, cx, cy, 24, 7, pct, lab, sub)
+    # cost panel долу — отдолу под mini-те
+    _draw_cost_panel(d, rx0, 160, rx1, h - 8, snap)
+
+
+def _big_focus_5h(d, w: int, h: int, usage, snap, session, fh, wk, fhp, wkp) -> None:
+    """5H focus: голям 5h gauge + ETA + страничен WK/CTX + cost."""
+    tok = session.tokens if session else None
+    ctx_pct = (tok / sc.CTX_LIMIT) * 100 if tok is not None else None
+    ctx_sub = f"{tok // 1000}K" if tok is not None else "—"
+    mini = [
+        (345, 90, wkp, "WK", uc._fmt_delta(wk.remaining()) if wk else "—"),
+        (425, 90, ctx_pct, "CTX", ctx_sub),
+    ]
+    _big_focus_rate(d, w, h, fh, fhp, "5H", 300.0, snap, mini)
+
+
+def _big_focus_wk(d, w: int, h: int, usage, snap, session, fh, wk, fhp, wkp) -> None:
+    """WK focus: голям WK gauge + ETA (седмичен хоризонт) + страничен 5h/CTX + cost."""
+    tok = session.tokens if session else None
+    ctx_pct = (tok / sc.CTX_LIMIT) * 100 if tok is not None else None
+    ctx_sub = f"{tok // 1000}K" if tok is not None else "—"
+    mini = [
+        (345, 90, fhp, "5H", uc._fmt_delta(fh.remaining()) if fh else "—"),
+        (425, 90, ctx_pct, "CTX", ctx_sub),
+    ]
+    _big_focus_rate(d, w, h, wk, wkp, "WK", 7 * 24 * 60.0, snap, mini)
+
+
+def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, fhp, wkp) -> None:
+    """CTX focus: голям CTX gauge (token count в центъра) + compact hint + странична 5H/WK."""
+    tok = session.tokens if session else 0
+    ctx_pct = (tok / sc.CTX_LIMIT) * 100 if tok is not None else 0
+    status = sc.status_for(tok)
+    ctx_col = _ctx_status_color(status)
+    ctx_val = f"{tok // 1000}K" if tok is not None else "—"
+
+    # Голям CTX ring
+    _draw_big_ring(d, 145, 180, 95, 20,
+                   min(100.0, ctx_pct), ctx_col, ctx_val, 48, ctx_col)
+    d.text((145, 55), "CTX", font=_font(FONT_BOLD, 16), fill=MUTED, anchor="ma")
+
+    # Slug + cap: разделен от долната част на пръстена (stroke extends to y≈285)
+    slug = sc.display_slug(session.project_slug) if session else "no session"
+    d.text((145, 290), f"{slug[:18]}  /{sc.CTX_LIMIT // 1000}K",
+           font=_font(FONT_BOLD, 12), fill=MUTED, anchor="ma")
+
+    # Action hint — долу, под slug-а
+    if status == "critical":
+        # Bbox-ът му трябва да побере в dyn region (46..244) — иначе 6px ивици остават
+        # при смяна critical→warn без mode-change (fresh-eyes F1).
+        d.rounded_rectangle([52, 304, 238, h - 2], radius=6, fill=DB_RED)
+        d.text((145, 311), "HANDOFF NOW",
+               font=_font(FONT_BOLD, 13), fill=(255, 255, 255), anchor="mm")
+    elif status == "warn":
+        d.text((145, 311), "consider /handoff",
+               font=_font(FONT_BOLD, 12), fill=DB_AMBER, anchor="mm")
+
+    # Right side: mini 5H + WK + cost
+    mini = [
+        (345, 90, fhp, "5H", uc._fmt_delta(fh.remaining()) if fh else "—"),
+        (425, 90, wkp, "WK", uc._fmt_delta(wk.remaining()) if wk else "—"),
+    ]
+    for cx, cy, pct, lab, sub in mini:
+        _draw_mini_gauge(d, cx, cy, 24, 7, pct, lab, sub)
+    _draw_cost_panel(d, 300, 160, w - 10, h - 8, snap)
+
+
+# Dynamic regions по mode — display.py ги ползва за инкрементален redraw.
+# Съдържа (x0, y0, x1, y1) региони, които се обновяват на всеки tick.
+# При смяна на mode (pick_focus_mode върне различно) display.py форсира пълен redraw.
+BIG_DYN_REGIONS = {
+    None: [  # calm: 3 ring-а ляво + cost panel дясно
+        (28, 54, 122, 196),    # 5H ring + label + reset
+        (152, 54, 248, 196),   # WK ring + label + reset
+        # CTX ring top-arc stroke стърчи на ~6px над bbox (PIL arc width центрирана
+        # на пътя) → y0 трябва да е ≤187 за да покрие (fresh-eyes F2).
+        (82, 185, 198, 316),   # CTX ring + slug
+        (302, 52, 470, 312),   # cost panel
+    ],
+    "5h": [
+        (46, 60, 244, 316),    # голям ring + ETA + reset
+        (316, 60, 454, 150),   # mini gauges WK/CTX
+        (302, 160, 470, 312),  # cost panel
+    ],
+    "wk": [
+        (46, 60, 244, 316),
+        (316, 60, 454, 150),
+        (302, 160, 470, 312),
+    ],
+    "ctx": [
+        (46, 60, 244, 320),    # голям CTX ring + slug (y=290) + action hint (y=304..318)
+        (316, 60, 454, 150),   # mini 5H/WK
+        (302, 160, 470, 312),  # cost panel
+    ],
+}
+
+
+def render_dashboard(usage, snap, w: int, h: int,
+                     profile=None, session=None, mode=None) -> Image.Image:
+    """Dashboard кадър. Big (480x320) има 4 layout-а: calm (mode=None) + focus_5h/wk/ctx.
+
+    `mode` се избира от pick_focus_mode(). Тук НЕ пресмятаме — приема mode-а, за да
+    може display.py да държи hysteresis state между tick-овете.
+    SmallTV (small, w<400) игнорира mode — винаги показва 2 ring-а (виж render_smalltv).
     """
     _apply_theme(theme_for_now())
     img = Image.new("RGB", (w, h), DB_BG)
@@ -236,9 +584,8 @@ def render_dashboard(usage, snap, w: int, h: int, profile=None, session=None) ->
     fhp = fh.utilization if fh else None
     wkp = wk.utilization if wk else None
     models = snap.block.models if snap and snap.block else []
-    today = snap.daily.today_cost if snap else 0.0
 
-    breaches = alarm_breaches(usage)   # аларма при >= ALARM_PCT
+    breaches = alarm_breaches(usage)
     alarm = bool(breaches)
     hdr_fill = DB_RED if alarm else NAVY
 
@@ -248,87 +595,14 @@ def render_dashboard(usage, snap, w: int, h: int, profile=None, session=None) ->
     def fr(size):
         return _font(FONT_REG, size)
 
-    if big:  # 480x320 (Turing)
-        hh = 44
-        d.rectangle([0, 0, w, hh], fill=hdr_fill)
-        if alarm:
-            _warn_tri(d, 24, hh // 2, 10)
-            d.text((44, hh // 2), "LIMIT  " + "  ".join(breaches), font=fb(18),
-                   fill=(255, 255, 255), anchor="lm")
-            d.text((w - 14, hh // 2), model_label(models), font=fb(15),
-                   fill=(255, 235, 235), anchor="rm")
-        else:
-            d.text((16, hh // 2), "CLAUDE USAGE", font=fb(20), fill=HEADER_TXT, anchor="lm")
-            if profile and profile.email:
-                d.text((w // 2, hh // 2), model_label(models), font=fb(16), fill=DB_AMBER, anchor="mm")
-                d.text((w - 14, hh // 2), ("! " if profile.mismatch_email else "") + profile.email,
-                       font=fr(13), fill=L_RED if profile.mismatch_email else HEADER_TXT,
-                       anchor="rm")
-            else:
-                d.text((w - 14, hh // 2), model_label(models), font=fb(16), fill=DB_AMBER, anchor="rm")
-
-        # пръстени (горе-ляво)
-        for cx, label, p, win in ((80, "5H", fhp, fh), (196, "WK", wkp, wk)):
-            draw_ring(d, cx, 96, 37, 10, p, 19)
-            d.text((cx, 138), label, font=fb(15), fill=TXT, anchor="ma")
-            d.text((cx, 156), uc._fmt_delta(win.remaining()) if win else "--",
-                   font=fr(11), fill=MUTED, anchor="ma")
-
-        # календар (долу-ляво, бяла карта)
-        d.rounded_rectangle([10, 176, 292, h - 8], radius=10, fill=CARD)
-        draw_calendar(d, 22, 188, 258, 118, datetime.now(),
-                      reset_date=wk.resets_at if wk else None)
-
-        # CTX карта (вдясно, цяла височина) — context tokens на активната Claude Code сесия
-        cx0 = 302
-        cx1 = w - 10
-        d.rounded_rectangle([cx0, 52, cx1, h - 8], radius=12, fill=CARD)
-        d.text((cx0 + 16, 70), "CTX", font=fb(14), fill=MUTED, anchor="lm")
-
-        if session is not None:
-            ctx_tokens = session.tokens
-            status = sc.status_for(ctx_tokens)
-            slug = sc.display_slug(session.project_slug)
-        else:
-            ctx_tokens = None
-            status = None
-            slug = "no active session"
-        ctx_color = _ctx_status_color(status)
-
-        num_s = f"{ctx_tokens / 1000:.1f}K" if ctx_tokens is not None else "--"
-        lim_s = f"/ {sc.CTX_LIMIT // 1000}K"
-        d.text((cx0 + 16, 108), num_s, font=fb(28), fill=ctx_color, anchor="lm")
-        d.text((cx1 - 14, 116), lim_s, font=fr(13), fill=MUTED, anchor="rm")
-
-        # progress bar 0 → CTX_LIMIT (клипваме >100% визуално, но цветът е червен)
-        bx0, bx1_ = cx0 + 16, cx1 - 14
-        by, bh = 142, 12
-        d.rounded_rectangle([bx0, by, bx1_, by + bh], radius=6, fill=RING_TRACK)
-        if ctx_tokens is not None:
-            frac = min(1.0, ctx_tokens / max(sc.CTX_LIMIT, 1))
-            fill_x = bx0 + int(round((bx1_ - bx0) * frac))
-            if fill_x > bx0 + 2:
-                d.rounded_rectangle([bx0, by, fill_x, by + bh], radius=6, fill=ctx_color)
-
-        # source slug (кой проект / кое репо) — clip до 20 chars
-        d.text(((cx0 + cx1) / 2, 174), slug[:20], font=fb(16), fill=MUTED, anchor="ma")
-
-        # divider
-        d.line([cx0 + 16, 196, cx1 - 14, 196], fill=RING_TRACK, width=1)
-
-        # today / week $ (запазени от старата SESSION карта — полезен daily контекст)
-        d.text((cx0 + 16, 218), "today", font=fr(13), fill=MUTED, anchor="lm")
-        d.text((cx1 - 14, 218), f"${today:.2f}", font=fb(14), fill=TXT, anchor="rm")
-        week_s = f"${snap.daily.week_cost:.0f}" if snap else "--"
-        d.text((cx0 + 16, 244), "week", font=fr(13), fill=MUTED, anchor="lm")
-        d.text((cx1 - 14, 244), week_s, font=fb(14), fill=TXT, anchor="rm")
-
-        # RESTART badge — само при critical (сигнал за kill-and-restart)
-        if status == "critical":
-            by0, by1 = h - 42, h - 20
-            d.rounded_rectangle([cx0 + 16, by0, cx1 - 14, by1], radius=6, fill=DB_RED)
-            d.text(((cx0 + cx1) / 2, (by0 + by1) / 2), "RESTART SESSION",
-                   font=fb(12), fill=(255, 255, 255), anchor="mm")
+    if big:
+        _draw_big_header(d, w, 44, hdr_fill, alarm, breaches, models, profile)
+        dispatch = {
+            "5h": _big_focus_5h,
+            "wk": _big_focus_wk,
+            "ctx": _big_focus_ctx,
+        }
+        (dispatch.get(mode) or _big_calm)(d, w, h, usage, snap, session, fh, wk, fhp, wkp)
     else:  # 240x240 (SmallTV)
         hh = 30
         d.rectangle([0, 0, w, hh], fill=hdr_fill)

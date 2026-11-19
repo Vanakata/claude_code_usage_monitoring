@@ -64,14 +64,9 @@ WIDTH, HEIGHT = 320, 480  # portrait dims; landscape -> 480x320 след SetOrie
 
 # Рендерът (dashboard тема, цветове, шрифтове) живее в render.py (споделен с SmallTV).
 
-# Динамични региони (480x320 dashboard), които render() обновява всеки цикъл
-# (фонът/header/календарът са в пълния кадър, рисуван при connect / смяна на ден).
-_DYN_REGIONS = [
-    (40, 54, 124, 168),    # 5H пръстен + label + reset
-    (156, 54, 240, 168),   # WK пръстен + label + reset
-    (300, 4, 468, 42),     # активен модел (header дясно)
-    (302, 52, 470, 312),   # CTX панел (тoкени + bar + slug + today/week + RESTART badge)
-]
+# Динамични региони — render_mod.BIG_DYN_REGIONS ги дава по mode (calm/5h/wk/ctx).
+# Използваме ги за инкрементален redraw — пълен кадър само при mode-change,
+# ден/тема/аларма/email промени.
 
 
 def _resilient_write_line(self, line: bytes) -> None:
@@ -126,24 +121,23 @@ def connect(port: str = COM_PORT) -> LcdCommRevA:
     lcd.SetOrientation(orientation=Orientation.REVERSE_LANDSCAPE)  # 480x320, обърнато 180°
     lcd._dash_base = False  # render() ще нарисува пълния кадър при първото извикване
     lcd._dash_day = None
+    lcd._dash_mode = None   # focus mode state (None=calm | "5h" | "wk" | "ctx")
     return lcd
 
 
 def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     """Dashboard рендер (480x320), инкрементален -> без насичане.
 
-    Пълен кадър (вкл. календар) се рисува при connect и при смяна на ден; иначе
-    се обновяват само динамичните региони (пръстени/модел/CTX стойности).
-    Profile (email/org) се чете на всеки tick (mtime-кеш → реагира на claude login).
-    `session` = SessionCtx от session_client (context tokens на активната сесия), None → '--'.
+    Пълен кадър се рисува при connect, смяна на ден/тема/аларма/email и **смяна
+    на focus mode** (calm↔5h/wk/ctx). Иначе — само динамичните региони за
+    активния mode (render_mod.BIG_DYN_REGIONS[mode]).
     """
     profile = pc.get_profile()
-    frame = render_mod.render_dashboard(usage, snap, 480, 320, profile=profile, session=session)
+    prev_mode = getattr(lcd, "_dash_mode", None)
+    mode = render_mod.pick_focus_mode(usage, session, prev_mode)
+    frame = render_mod.render_dashboard(usage, snap, 480, 320,
+                                        profile=profile, session=session, mode=mode)
     today = date.today()
-    wk = usage.seven_day if usage else None
-    # ключ за календарната лента — сменя ли се reset датата (вкл. None->дата при идване
-    # на данните след 429), трябва пълен redraw, иначе лентата няма да се появи
-    reset_key = wk.resets_at.astimezone().date() if (wk and wk.resets_at) else None
     theme = render_mod.theme_for_now()  # смяна на тема (ден/нощ) -> пълен redraw
     alarm_now = bool(render_mod.alarm_breaches(usage))  # аларма -> рамка/червен header
     # email + mismatch флаг са в header-а (статичен регион) -> смяна на акаунта ИЛИ
@@ -151,20 +145,20 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     email = (profile.email, bool(profile.mismatch_email)) if profile else None
     need_full = (not getattr(lcd, "_dash_base", False)
                  or getattr(lcd, "_dash_day", None) != today
-                 or getattr(lcd, "_dash_reset", "init") != reset_key
                  or getattr(lcd, "_dash_theme", "init") != theme
                  or alarm_now or getattr(lcd, "_dash_alarm", False) != alarm_now
-                 or getattr(lcd, "_dash_email", "init") != email)
+                 or getattr(lcd, "_dash_email", "init") != email
+                 or prev_mode != mode)
     if need_full:
-        lcd.DisplayPILImage(frame, 0, 0)   # пълен кадър при connect/ден/reset/тема/аларма/email
+        lcd.DisplayPILImage(frame, 0, 0)   # пълен кадър
         lcd._dash_base = True
         lcd._dash_day = today
-        lcd._dash_reset = reset_key
         lcd._dash_theme = theme
         lcd._dash_alarm = alarm_now
         lcd._dash_email = email
+        lcd._dash_mode = mode
     else:
-        for (x, y, x2, y2) in _DYN_REGIONS:
+        for (x, y, x2, y2) in render_mod.BIG_DYN_REGIONS.get(mode, []):
             lcd.DisplayPILImage(frame.crop((x, y, x2, y2)), x, y)
 
 

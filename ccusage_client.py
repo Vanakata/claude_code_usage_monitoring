@@ -38,6 +38,12 @@ def _run_ccusage(*args: str) -> dict:
         )
 
     cmd = [exe, *args, "--json"]
+    # ccusage търси JSONL-ите в $CLAUDE_CONFIG_DIR/projects/, а не в ~/.claude/projects/
+    # по default. Без тоя env returns празен {"daily": [], "blocks": []} — виж run.log
+    # „ccusage недостъпен" тикове. Фиксваме го само за това subprocess извикване.
+    env = dict(os.environ)
+    env.setdefault("CLAUDE_CONFIG_DIR",
+                   str(os.path.join(os.path.expanduser("~"), ".claude")))
     try:
         # На Windows ccusage е .cmd shim -> нужен е shell за изпълнение.
         proc = subprocess.run(
@@ -46,6 +52,7 @@ def _run_ccusage(*args: str) -> dict:
             text=True,
             shell=(os.name == "nt"),
             timeout=30,
+            env=env,
         )
     except FileNotFoundError as exc:  # pragma: no cover - покрито от which() горе
         raise CcusageError(f"ccusage не може да се изпълни: {exc}") from exc

@@ -23,10 +23,38 @@ PROJECTS_DIR = HOME / ".claude" / "projects"
 
 # По-стара от това = "мълчи" (не активна сесия за kill-restart сигнала).
 STALE_AFTER_SEC = int(os.environ.get("CLAUDE_USAGE_SESSION_STALE", "300"))  # 5 min
-# 100k = праг за kill-and-restart (NDC "How I Tamed Claude"). Виж CLAUDE.md.
-CTX_LIMIT = int(os.environ.get("CLAUDE_USAGE_CTX_LIMIT", "100000"))
-# 60k = warn: активно време е да мислиш за приключване на сесията.
-CTX_WARN = int(os.environ.get("CLAUDE_USAGE_CTX_WARN", "60000"))
+
+# Prag-овете са aligned с oss-skills/context-budget-watch hook-а: той калибрира
+# threshold = p25 на наблюдените compact_boundary.preTokens (clamp 150K..900K,
+# fallback 150K), и говори на всеки +200K band над него. Display-ът mirror-ва:
+#   WARN   = hook threshold (hook-ът проговорва)
+#   LIMIT  = threshold + 200K (hook-ът ескалира на band 1)
+# Env CLAUDE_USAGE_CTX_WARN/LIMIT override-ват.
+HOOK_CACHE = HOME / ".claude" / "handoffs" / ".context-calibration.json"
+HOOK_FLOOR = 150_000
+HOOK_BAND = 200_000
+
+
+def _hook_threshold() -> int:
+    """Калибрирания warn-prag от context-budget hook-cache. Fallback FLOOR."""
+    try:
+        data = json.loads(HOOK_CACHE.read_text(encoding="utf-8"))
+        t = int(data.get("threshold") or HOOK_FLOOR)
+        return max(HOOK_FLOOR, t)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return HOOK_FLOOR
+
+
+def _env_int_or(name: str, default: int) -> int:
+    """Env override; 0/празно/invalid → default."""
+    try:
+        return int(os.environ.get(name, "") or 0) or default
+    except ValueError:
+        return default
+
+
+CTX_WARN = _env_int_or("CLAUDE_USAGE_CTX_WARN", _hook_threshold())
+CTX_LIMIT = _env_int_or("CLAUDE_USAGE_CTX_LIMIT", CTX_WARN + HOOK_BAND)
 
 # Последният assistant reply обикновено е <5KB; 64KB tail е с голям запас.
 _TAIL_BYTES = 64 * 1024
