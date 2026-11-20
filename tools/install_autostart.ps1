@@ -13,7 +13,14 @@ if (-not (Test-Path $cmd)) { throw "Липсва $cmd" }
 $needsElevation = $Target -ne 'smalltv'
 
 # Target-ът отива като аргумент към start.cmd (то го чете като %1 override).
-$action    = New-ScheduledTaskAction -Execute $cmd -Argument $Target
+# conhost --headless: без console прозорец. Видимият при logon се затваря по погрешка
+# и убива loop-а (0xC000013A) без ред в лога. conhost живее до последния закачен към
+# конзолата процес (затова ccusage върви с CREATE_NO_WINDOW), а exit code-ът не стига до
+# task-а -> start.cmd го пише в run.log. Относителен път + WorkingDirectory: conhost
+# пре-tokenize-ва аргументите и път с интервал и ( ) & се чупи в cmd /c.
+$action    = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" `
+    -Argument "--headless cmd.exe /c tools\start.cmd $Target" `
+    -WorkingDirectory (Split-Path $PSScriptRoot -Parent)
 
 # Два trigger-а: старт при logon + watchdog на 10 мин. (MultipleInstances=IgnoreNew ->
 # ако loop-ът върви, повторният старт се игнорира; ако е умрял, възкръсва до 10 мин.)

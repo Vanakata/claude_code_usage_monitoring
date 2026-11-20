@@ -118,11 +118,20 @@ Loop-ът обновява дисплея на всеки `CLAUDE_USAGE_INTERVAL
 **Автостарт (Windows, на logon, elevated):** от **elevated** PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\install_autostart.ps1
+powershell -ExecutionPolicy Bypass -File tools\install_autostart.ps1 -Target turing   # turing | both | smalltv (default!)
 Start-ScheduledTask -TaskName ClaudeUsageDisplay   # стартирай веднага
 ```
 
-Task-ът трябва да е **elevated** (Highest), иначе не може да убие protected `TURMO.exe`. Логове: `work\run.log`. Махане: `Unregister-ScheduledTask -TaskName ClaudeUsageDisplay -Confirm:$false`.
+`-Target` подай винаги: без него task-ът се регистрира за `smalltv` и без elevation, а `start.cmd` приоритизира аргумента пред hostname switch-а. Task-ът за `turing`/`both` трябва да е **elevated** (Highest), иначе не може да убие protected `TURMO.exe`. Логове: `work\run.log`. Махане: `Unregister-ScheduledTask -TaskName ClaudeUsageDisplay -Confirm:$false`.
+
+Task-ът върви **без прозорец** (`conhost --headless`), за да не може да се затвори по погрешка. Ако процесът умре, `start.cmd` пише `[start] run.py излезе с код N` в лога, а 10-минутният trigger го вдига отново. Task, регистриран от по-стар installer, няма този trigger (`schtasks /query /tn ClaudeUsageDisplay /xml` показва само `LogonTrigger`) — пусни installer-а пак, с `-Target`. Рестарт след промяна в кода и трайно спиране (elevated):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\restart.ps1         # kill на нашия run.py + старт
+powershell -ExecutionPolicy Bypass -File tools\restart.ps1 -Stop   # kill + Disable-ScheduledTask
+```
+
+Не ползвай `Stop-ScheduledTask` / End, докато нашият `run.py` е жив: той убива само conhost, python-ът остава, а 10 мин по-късно trigger-ът вдига втори процес срещу същия COM порт. Изключение: ако `restart.ps1` каже, че task-ът е още Running след 30 s, python-ът вече е убит и нещо друго държи конзолата. Тогава `Stop-ScheduledTask` е правилният изход, след него пак `restart.ps1`. По същата причина не пускай `run.py` ръчно, докато task-ът е enabled.
 
 ## SmallTV Ultra — втори дисплей (HTTP/WiFi)
 

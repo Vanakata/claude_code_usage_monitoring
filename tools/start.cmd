@@ -24,3 +24,9 @@ REM устройството по мрежата. Задай env var само а
 REM Log rotation: над ~5MB -> завърти в run.log.1 (иначе расте вечно)
 for %%A in ("work\run.log") do if %%~zA gtr 5242880 move /y "work\run.log" "work\run.log.1" >nul
 ".venv\Scripts\python.exe" run.py >> "work\run.log" 2>&1
+REM Task-ът върви през conhost --headless, който не предава exit code-а -> пишем го тук.
+REM Timestamp от python (%date% е локализиран и излиза mojibake), редиректът е отпред,
+REM иначе "код 1>>" е пренасочване на stream 1.
+set RC=%errorlevel%
+".venv\Scripts\python.exe" -c "import datetime as d; print(d.datetime.now().strftime('%%Y-%%m-%%d %%H:%%M:%%S'), end=' ')" >> "work\run.log" 2>&1
+>> "work\run.log" echo [start] run.py излезе с код %RC%
