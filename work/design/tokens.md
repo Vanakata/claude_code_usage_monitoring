@@ -1,28 +1,31 @@
 # Design tokens — Claude Usage dashboard (v2 draft)
 
-Source of truth: `render.py` (`_apply_theme`, palette globals). Тази таблица е
+Source of truth: `render.py` (`_PALETTES`, `_apply_theme`). Тази таблица е
 човекочетимото огледало — при разминаване кодът печели.
 
 ## Палитра
 
-| Role | Token | Dark | Light |
-|---|---|---|---|
-| Background | `DB_BG` | `#10141E` | `#ECEFF3` |
-| Card fill | `CARD` | `#1C2232` | `#FFFFFF` |
-| Card border | `CARD_BORDER` | `#242C3E` | `#DCE1E9` |
-| Header band | `NAVY` | `#161C2E` | `#1C2A4A` |
-| Text primary | `TXT` | `#E2E7F0` | `#1C2A4A` |
-| Text on header | `HEADER_TXT` | `#ECF0F8` | `#F4F7FA` |
-| Text secondary | `MUTED` | `#8E98AC` | `#687488` |
-| Track (ring/bar empty) | `RING_TRACK` | `#2D3548` | `#DEE3EA` |
-| Accent / model | `DB_AMBER` | `#F5AF37` | `#C6840C` |
-| Ring low / safe | `TEAL` | `#26B2AA` | `#108C86` |
-| Warn | `DB_AMBER` | `#F5AF37` | `#C6840C` |
-| Critical / alarm | `DB_RED` | `#E45252` | `#D04040` |
+„Midnight glow" (`_PALETTES`), от 2026-11-20.
 
-**Защо light accent-ите са потъмнени:** `#26B2AA` teal и `#F5AF37` amber избеляват
-до нечитаемост върху бяла карта. Light темата ползва потъмнени варианти (`#108C86`,
-`#C6840C`) за да държат WCAG-приемлив контраст на `#FFFFFF`.
+| Role | Key → global | Dark | Light |
+|---|---|---|---|
+| Background gradient top | `bg_top` → `DB_BG` | `#0D1120` | `#F6F7FD` |
+| Background gradient bottom | `bg_bottom` | `#070912` | `#E2E7F6` |
+| Halo behind rings | `glow` / `glow_alpha` | `#2C3E78` / 0.7 | `#FFFFFF` / 0.9 |
+| Header band | `hdr` → `NAVY` | `#12172A` | `#E8ECFA` |
+| Card fill | `card` → `CARD` | `#151B2F` | `#FFFFFF` |
+| Card border | `border` → `CARD_BORDER` | `#242E50` | `#D8DEF0` |
+| Divider | `divider` → `DIVIDER` | `#1E2642` | `#D6DCEE` |
+| Text primary / on header | `txt` → `TXT`, `HEADER_TXT` | `#E4EAF8` | `#1C2242` |
+| Text secondary | `muted` → `MUTED` | `#8490B4` | `#707998` |
+| Track (ring/bar empty) | `track` → `RING_TRACK` | `#212946` | `#DEE3F3` |
+| Accent / model / logo dot | `accent` → `ACCENT` | `#A490FF` | `#6C56D6` |
+| Ring low / safe | `teal` → `TEAL` | `#54D4C8` | `#1696A8` |
+| Warn | `amber` → `DB_AMBER` | `#F7BC54` | `#E49426` |
+| Critical / alarm | `red` → `DB_RED` | `#F06670` | `#DC4E5C` |
+
+Фонът се dither-ва до RGB565 (Bayer 4×4) в `_background` — Turing-ът отрязва до
+565 без dithering и плавният тъмен градиент иначе излиза на ивици.
 
 ## Threshold-и (state color mapping)
 
@@ -42,8 +45,8 @@ CTX статус-думи: safe → `HEADROOM`, warn → `WRAP UP SOON`, critica
 | CTX hero | Bold | 40 | дясна карта, context tokens |
 | Metric primary | Bold | 30 | TODAY $, ambient CTX 46 |
 | Ring % | Bold | 19 (Turing) / 28 (SmallTV) | център на ринг |
-| Header title | Bold | 20 | "CLAUDE USAGE" |
-| Model badge | Bold | 16 | header center/right |
+| Header title | Bold | 16 | "CLAUDE USAGE" (Turing) |
+| Model badge | Bold | 15 | header center/right (Turing) |
 | Section label | Regular | 12 | "TODAY", "CTX" |
 | Metric secondary | Bold | 14 | burn/proj/week стойности |
 | Row label | Regular | 13 | burn/proj/week етикети |

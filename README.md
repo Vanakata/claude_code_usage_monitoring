@@ -92,7 +92,7 @@ Turing-ската vendor app **`TURMO.exe`** (TURING MOnitor) auto-start-ва и
 ./.venv/Scripts/python.exe display.py    # рисува един кадър (виж refresh loop по-долу)
 ```
 
-Рисува на 480×320 (matrix фон `assets/background.png`):
+Рисува на 480×320 (градиентен фон с ореол от `render.py`, light/dark по `CLAUDE_USAGE_THEME`):
 - **5H / WK gauge** — реалните Claude rate-limit % + reset, същите като `/usage`
 - **SESSION** — cost/tokens на активния 5h блок (от ccusage)
 
@@ -105,7 +105,7 @@ Turing-ската vendor app **`TURMO.exe`** (TURING MOnitor) auto-start-ва и
 
 ⚠️ `/api/oauth/usage` е **недокументиран** endpoint (reverse-engineer-нат от Claude Code `extension.js`). Дава точните `/usage` % — за разлика от ccusage approximation, защото лимитът тежи по модел вътрешно. Може да се счупи на Claude Code ъпдейт. Token-ът изтича; Claude Code го refresh-ва, иначе ще трябва собствен refresh през `/v1/oauth/token`.
 
-Фонът се генерира с `tools/gen_background.py` (matrix / code / circuit варианти).
+Фонът на Turing-а се смята в `render._background` и се dither-ва до RGB565 (иначе градиентът излиза на ивици). `assets/background.png` (старият matrix фон) вече не се ползва. `tools/gen_background.py` генерира `assets/background_240.png`, който `display_smalltv` още зарежда в rings режим — не го трий.
 
 ## Refresh loop + автостарт
 

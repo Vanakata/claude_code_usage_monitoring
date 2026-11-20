@@ -5,8 +5,7 @@
   - usage_client.fetch_usage()  -> РЕАЛНИ 5h/weekly utilization % + reset (като /usage)
   - ccusage_client.fetch_snapshot() -> session cost/tokens на активния блок
 
-Рисува върху dark matrix background (assets/background.png) — текстът/баровете са с
-прозрачен фон, за да се вижда картинката. Виж work/tomorrow.md.
+Кадърът (фон, цветове, layout) идва целият от render.render_dashboard.
 """
 from __future__ import annotations
 

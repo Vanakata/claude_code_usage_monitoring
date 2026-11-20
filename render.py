@@ -17,6 +17,7 @@ import re
 from datetime import datetime
 from functools import lru_cache
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 import ccusage_client as cc
@@ -93,30 +94,67 @@ def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
     return _FONTS[key]
 
 
-# --- Dashboard тема (DARK, радиални пръстени) ---
-DB_BG = (16, 20, 30)          # тъмен фон
-CARD = (28, 34, 50)           # тъмна карта
-NAVY = (22, 28, 46)           # header лента (тъмно navy)
-TXT = (226, 231, 240)         # основен светъл текст
-HEADER_TXT = (236, 240, 248)
-DB_AMBER = (245, 175, 55)     # accent (модел)
-TEAL = (38, 178, 170)         # ring нисък %
-MUTED = (142, 152, 172)       # вторичен текст
-RING_TRACK = (45, 53, 72)     # празна част на пръстена
-DB_RED = (228, 82, 82)
+# --- Dashboard тема „Midnight glow": градиентен фон + мек ореол зад пръстените ---
+_PALETTES = {
+    "light": dict(bg_top=(246, 247, 253), bg_bottom=(226, 231, 246),
+                  glow=(255, 255, 255), glow_alpha=0.9,
+                  hdr=(232, 236, 250), card=(255, 255, 255), border=(216, 222, 240),
+                  divider=(214, 220, 238), txt=(28, 34, 66), muted=(112, 121, 152),
+                  track=(222, 227, 243), teal=(22, 150, 168), amber=(228, 148, 38),
+                  red=(220, 78, 92), accent=(108, 86, 214)),
+    "dark": dict(bg_top=(13, 17, 32), bg_bottom=(7, 9, 18),
+                 glow=(44, 62, 120), glow_alpha=0.7,
+                 hdr=(18, 23, 42), card=(21, 27, 47), border=(36, 46, 80),
+                 divider=(30, 38, 66), txt=(228, 234, 248), muted=(132, 144, 180),
+                 track=(33, 41, 70), teal=(84, 212, 200), amber=(247, 188, 84),
+                 red=(240, 102, 112), accent=(164, 144, 255)),
+}
+
+
+def _palette_key(mode: str) -> str:
+    return "light" if mode == "light" else "dark"
 
 
 def _apply_theme(mode: str) -> None:
     """Сетва цветовете на палитрата (light / dark)."""
     global DB_BG, CARD, NAVY, TXT, HEADER_TXT, DB_AMBER, TEAL, MUTED, RING_TRACK, DB_RED
-    if mode == "light":
-        DB_BG, CARD, NAVY, TXT = (236, 239, 243), (255, 255, 255), (28, 42, 74), (28, 42, 74)
-        HEADER_TXT, DB_AMBER, TEAL = (244, 247, 250), (245, 166, 35), (26, 150, 150)
-        MUTED, RING_TRACK, DB_RED = (122, 134, 152), (220, 225, 232), (220, 70, 70)
-    else:  # dark
-        DB_BG, CARD, NAVY, TXT = (16, 20, 30), (28, 34, 50), (22, 28, 46), (226, 231, 240)
-        HEADER_TXT, DB_AMBER, TEAL = (236, 240, 248), (245, 175, 55), (38, 178, 170)
-        MUTED, RING_TRACK, DB_RED = (142, 152, 172), (45, 53, 72), (228, 82, 82)
+    global CARD_BORDER, DIVIDER, ACCENT
+    p = _PALETTES[_palette_key(mode)]
+    DB_BG, CARD, NAVY, TXT, HEADER_TXT = p["bg_top"], p["card"], p["hdr"], p["txt"], p["txt"]
+    DB_AMBER, TEAL, MUTED, RING_TRACK, DB_RED = (p["amber"], p["teal"], p["muted"],
+                                                 p["track"], p["red"])
+    CARD_BORDER, DIVIDER, ACCENT = p["border"], p["divider"], p["accent"]
+
+
+_apply_theme("dark")
+
+
+_BAYER4 = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]])
+_RGB565_STEP = np.array([8, 4, 8])
+
+
+@lru_cache(maxsize=4)
+def _background(mode: str, w: int, h: int) -> Image.Image:
+    """Фонът на big кадъра: вертикален градиент + ореол (елипса) зад лявата колона.
+
+    Turing-ът праща кадъра като RGB565 с отрязване (r>>3, g>>2, b>>3), което прави
+    плавния тъмен градиент на ивици — затова ordered dither до 565 нивата. Стойностите
+    са кратни на стъпката: отрязването на дисплея не ги пипа и preview-то е като екрана.
+    Кешира се (викат го и кадрите на sweep/pulse) — копирай преди рисуване.
+    """
+    p = _PALETTES[_palette_key(mode)]
+    yy, xx = np.mgrid[0:h, 0:w] + 0.5
+    top, bottom, glow = (np.array(p[k], dtype=float) for k in ("bg_top", "bg_bottom", "glow"))
+    rgb = top + (bottom - top) * (yy / h)[..., None]
+    dist = np.hypot((xx - 0.31 * w) / (0.53 * w), (yy - 0.58 * h) / (0.78 * h))
+    rgb += (glow - rgb) * (np.clip(1 - dist, 0, 1) * p["glow_alpha"])[..., None]
+    thr = (_BAYER4[yy.astype(int) % 4, xx.astype(int) % 4] + 0.5) / 16
+    q = np.floor(rgb / _RGB565_STEP + thr[..., None]) * _RGB565_STEP
+    return Image.fromarray(np.minimum(q, 256 - _RGB565_STEP).astype(np.uint8))
+
+
+def _card(d, box) -> None:
+    d.rounded_rectangle(box, radius=12, fill=CARD, outline=CARD_BORDER, width=1)
 
 
 def theme_for_now() -> str:
@@ -353,25 +391,27 @@ def _draw_big_header(d, w: int, hh: int, hdr_fill, alarm: bool, breaches,
                      models, profile) -> None:
     """Общ header за всички big modes (calm + focus)."""
     d.rectangle([0, 0, w, hh], fill=hdr_fill)
+    cy = hh // 2
     if alarm:
-        _warn_tri(d, 24, hh // 2, 10)
-        d.text((44, hh // 2), "LIMIT  " + "  ".join(breaches),
+        _warn_tri(d, 24, cy, 10)
+        d.text((44, cy), "LIMIT  " + "  ".join(breaches),
                font=_font(FONT_BOLD, 18), fill=(255, 255, 255), anchor="lm")
-        d.text((w - 14, hh // 2), model_label(models),
+        d.text((w - 14, cy), model_label(models),
                font=_font(FONT_BOLD, 15), fill=(255, 235, 235), anchor="rm")
         return
-    d.text((16, hh // 2), "CLAUDE USAGE",
-           font=_font(FONT_BOLD, 20), fill=HEADER_TXT, anchor="lm")
+    d.line([12, hh, w - 12, hh], fill=DIVIDER, width=1)
+    _aa_disk(d, 19.5, cy + 0.5, 5, ACCENT)
+    d.text((32, cy), "CLAUDE USAGE", font=_font(FONT_BOLD, 16), fill=HEADER_TXT, anchor="lm")
     if profile and profile.email:
-        d.text((w // 2, hh // 2), model_label(models),
-               font=_font(FONT_BOLD, 16), fill=DB_AMBER, anchor="mm")
-        d.text((w - 14, hh // 2),
+        d.text((w // 2 + 20, cy), model_label(models),
+               font=_font(FONT_BOLD, 15), fill=ACCENT, anchor="mm")
+        d.text((w - 14, cy),
                ("! " if profile.mismatch_email else "") + profile.email,
-               font=_font(FONT_REG, 13),
-               fill=L_RED if profile.mismatch_email else HEADER_TXT, anchor="rm")
+               font=_font(FONT_REG, 12),
+               fill=L_RED if profile.mismatch_email else MUTED, anchor="rm")
     else:
-        d.text((w - 14, hh // 2), model_label(models),
-               font=_font(FONT_BOLD, 16), fill=DB_AMBER, anchor="rm")
+        d.text((w - 14, cy), model_label(models),
+               font=_font(FONT_BOLD, 15), fill=ACCENT, anchor="rm")
 
 
 def _draw_big_ring(d, cx: int, cy: int, r: int, th: int, pct, color,
@@ -396,8 +436,8 @@ def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct,
 
 def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
     """Right-side cost card: burn / block → проекция / today / week. Общ за focus modes."""
-    d.rounded_rectangle([x0, y0, x1, y1], radius=10, fill=CARD)
-    pad = 10
+    _card(d, [x0, y0, x1, y1])
+    pad = 12
 
     block = snap.block if snap else None
     daily = snap.daily if snap else None
@@ -425,7 +465,7 @@ def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
                font=_font(FONT_BOLD, 14), fill=proj_col, anchor="rm")
     y += 28
 
-    d.line([x0 + pad, y, x1 - pad, y], fill=RING_TRACK, width=1)
+    d.line([x0 + pad, y, x1 - pad, y], fill=DIVIDER, width=1)
     y += 10
 
     d.text((x0 + pad, y), "today", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
@@ -674,10 +714,11 @@ def render_dashboard(usage, snap, w: int, h: int,
     Всичко извън пръстена (ETA, аларма, hint-ове) остава по реалните данни. Само big.
     `ctx_tip` (0..1) рисува светещ връх в края на CTX дъгата — фаза на pulse-а.
     """
-    _apply_theme(theme_for_now())
-    img = Image.new("RGB", (w, h), DB_BG)
-    d = ImageDraw.Draw(img)
+    theme = theme_for_now()
+    _apply_theme(theme)
     big = w >= 400
+    img = _background(theme, w, h).copy() if big else Image.new("RGB", (w, h), DB_BG)
+    d = ImageDraw.Draw(img)
 
     fh = usage.five_hour if usage else None
     wk = usage.seven_day if usage else None
@@ -721,7 +762,7 @@ def render_dashboard(usage, snap, w: int, h: int,
                        anchor="lm")
             else:
                 d.text((8, hh // 2), "CLAUDE", font=fb(14), fill=HEADER_TXT, anchor="lm")
-            d.text((w - 7, hh // 2), model_label(models), font=fb(12), fill=DB_AMBER, anchor="rm")
+            d.text((w - 7, hh // 2), model_label(models), font=fb(12), fill=ACCENT, anchor="rm")
 
         # САМО пръстени (по-големи, за по-добра четимост) + reset време; без cost/tokens
         for cx, label, p, win in ((62, "5H", fhp, fh), (178, "WK", wkp, wk)):
