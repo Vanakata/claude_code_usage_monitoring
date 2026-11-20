@@ -11,6 +11,7 @@ CLAUDE_USAGE_TARGET: turing | smalltv | both (default turing).
 ВАЖНО: Turing backend-ът убива protected TURMO.exe -> пусни процеса **elevated**
 (autostart task с highest privileges). SmallTV (HTTP) не иска elevation. Виж README.
 """
+import faulthandler
 import os
 import subprocess
 import sys
@@ -70,6 +71,14 @@ SETTLE_SECONDS = int(os.environ.get("CLAUDE_USAGE_SETTLE", "4"))  # MCU boot с�
 # Преди беше нощ 22-07 + ccusage активен блок: гасеше докато още работиш вечер, а
 # ccusage гърми на някои машини и тогава второто правило изобщо не хващаше.
 IDLE_MIN = int(os.environ.get("CLAUDE_USAGE_IDLE_MIN", "30"))
+# Жив, но висящ процес е най-лошият случай: write_timeout помага само ако драйверът
+# спазва COMMTIMEOUTS (иначе pyserial чака IRP-то вечно), а task-ът е IgnoreNew и не го
+# подменя -> екранът замръзва за часове. Итерация над WATCHDOG_SEC -> stack в run.log +
+# exit 1, а 10-минутният trigger на task-а вдига нов процес. Итерацията включва INTERVAL
+# сън (animate() пише по serial-а и там), затова бюджетът е над него. Реалистичният
+# най-лош тик е 2-4 мин; сумата на всички retry-и минава 10 мин, но иска serial, 401 и
+# мрежа да куцат едновременно, а цената на фалшив fire е само рестарт.
+WATCHDOG_SEC = INTERVAL + 600
 
 
 def _should_sleep(now: datetime) -> bool:
@@ -330,6 +339,8 @@ def _loop(drivers) -> int:
     next_fetch = 0.0  # monotonic deadline; 0 = дърпай веднага при старт
     try:
         while True:
+            # всяко викане отменя предното -> броим само текущата итерация
+            faulthandler.dump_traceback_later(WATCHDOG_SEC, exit=True)
             now_m = time.monotonic()
             if now_m >= next_fetch:
                 try:
