@@ -165,13 +165,13 @@ def _ring_ink(geom, with_tip):
     cx, cy, r, th = geom
     im = Image.new("L", (480, 320), 0)
     dr = ImageDraw.Draw(im)
-    dr.arc([cx - r, cy - r, cx + r, cy + r], 0, 360, fill=255, width=th)
+    R._aa_ring(dr, cx, cy, r, th, 100, 255, 255)
     if with_tip:
-        rad, rr = th * 0.65, r - th / 2
+        rad, rr = th * 0.65, r + 0.5 - th / 2
         for i in range(1001):
             ang = math.radians(-90 + i * 0.36)
-            tx, ty = cx + rr * math.cos(ang), cy + rr * math.sin(ang)
-            dr.ellipse([tx - rad, ty - rad, tx + rad, ty + rad], fill=255)
+            R._aa_disk(dr, cx + 0.5 + rr * math.cos(ang), cy + 0.5 + rr * math.sin(ang),
+                       rad, 255)
     return im
 
 

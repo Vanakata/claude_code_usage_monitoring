@@ -15,6 +15,7 @@ import math
 import os
 import re
 from datetime import datetime
+from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -204,12 +205,62 @@ def _ring_color(pct) -> tuple:
     return TEAL
 
 
+# Anti-aliasing на пръстените: PIL arc/ellipse рисуват назъбено, затова формата се
+# рисува в маска _SS пъти по-голяма, смалява се с box filter и се налага с d.bitmap.
+# Координатите са непрекъснати: център на пиксел k е k+0.5.
+_SS = 4
+
+
+def _ss_box(ux: float, uy: float, q: float) -> list:
+    """Bbox в _SS-маската за кръг с център (ux, uy) и радиус q (локални координати)."""
+    return [(ux - q) * _SS, (uy - q) * _SS, (ux + q) * _SS - 1, (uy + q) * _SS - 1]
+
+
+@lru_cache(maxsize=None)
+def _track_mask(r: int, th: int) -> Image.Image:
+    """Маска на целия пръстен (за track-а) с начало (cx-r-1, cy-r-1)."""
+    n, c, ro = 2 * r + 3, r + 1.5, r + 0.5
+    m = Image.new("L", (n * _SS, n * _SS), 0)
+    md = ImageDraw.Draw(m)
+    md.ellipse(_ss_box(c, c, ro), fill=255)
+    md.ellipse(_ss_box(c, c, ro - th), fill=0)
+    return m.reduce(_SS)
+
+
+def _aa_ring(d, cx: int, cy: int, r: int, th: int, pct, track, color) -> None:
+    """Track + дъга от 12 часа по часовниковата, със заоблени краища.
+
+    Геометрията е като на PIL arc (външен ръб r, stroke th навътре), за да пасне на
+    RING_GEOM и на маските в display.py. Без AA-ресни извън r+1.
+    """
+    x0, y0 = cx - r - 1, cy - r - 1
+    d.bitmap((x0, y0), _track_mask(r, th), fill=track)
+    if pct is None or pct <= 0:
+        return
+    sweep = min(100.0, pct) / 100.0 * 360.0
+    n, c, ro = 2 * r + 3, r + 1.5, r + 0.5
+    m = Image.new("L", (n * _SS, n * _SS), 0)
+    md = ImageDraw.Draw(m)
+    md.arc(_ss_box(c, c, ro), -90, -90 + sweep, fill=255, width=th * _SS)
+    if sweep < 360:
+        rm = ro - th / 2
+        for a in (math.radians(-90), math.radians(-90 + sweep)):
+            md.ellipse(_ss_box(c + rm * math.cos(a), c + rm * math.sin(a), th / 2), fill=255)
+    d.bitmap((x0, y0), m.reduce(_SS), fill=color)
+
+
+def _aa_disk(d, ux: float, uy: float, q: float, fill) -> None:
+    """Плътен кръг с център (ux, uy) и радиус q в непрекъснати координати."""
+    x0, y0 = math.floor(ux - q) - 1, math.floor(uy - q) - 1
+    n = math.ceil(2 * q) + 3
+    m = Image.new("L", (n * _SS, n * _SS), 0)
+    ImageDraw.Draw(m).ellipse(_ss_box(ux - x0, uy - y0, q), fill=255)
+    d.bitmap((x0, y0), m.reduce(_SS), fill=fill)
+
+
 def draw_ring(d: ImageDraw.ImageDraw, cx: int, cy: int, r: int, th: int, pct, pct_size: int) -> None:
-    """Радиален gauge: сив track + цветна дъга (от 12 часа, по часовниковата) + център %."""
-    box = [cx - r, cy - r, cx + r, cy + r]
-    d.arc(box, 0, 360, fill=RING_TRACK, width=th)
-    if pct is not None and pct > 0:
-        d.arc(box, -90, -90 + min(100.0, pct) / 100.0 * 360.0, fill=_ring_color(pct), width=th)
+    """Радиален gauge: track + цветна дъга (от 12 часа, по часовниковата) + център %."""
+    _aa_ring(d, cx, cy, r, th, pct, RING_TRACK, _ring_color(pct))
     s = f"{pct:.0f}%" if pct is not None else "--"
     d.text((cx, cy), s, font=_font(FONT_BOLD, pct_size), fill=TXT, anchor="mm")
 
@@ -329,11 +380,7 @@ def _draw_big_ring(d, cx: int, cy: int, r: int, th: int, pct, color,
 
     Центърът НЕ е задължително „%" (CTX показва „227K"). Шрифт/цвят параметрични.
     """
-    box = [cx - r, cy - r, cx + r, cy + r]
-    d.arc(box, 0, 360, fill=RING_TRACK, width=th)
-    if pct is not None and pct > 0:
-        d.arc(box, -90, -90 + min(100.0, pct) / 100.0 * 360.0,
-              fill=color, width=th)
+    _aa_ring(d, cx, cy, r, th, pct, RING_TRACK, color)
     d.text((cx, cy), center_text, font=_font(FONT_BOLD, center_size),
            fill=center_color or TXT, anchor="mm")
 
@@ -395,7 +442,7 @@ def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
 # Геометрия на пръстените: mode -> ключ -> (cx, cy, r, th). Един източник за layout-а
 # и за анимацията в display.py (dirty rects по пръстен). PIL рисува stroke-а НАВЪТРЕ
 # от bbox-а: външен ръб r, вътрешен r-th+1.
-_GEO_BIG = (145, 180, 95, 20)
+_GEO_BIG = (145, 168, 88, 18)  # долният ръб y=256 — под него редовете reset/ETA (270, 288)
 _GEO_MINI_L = (345, 90, 24, 7)
 _GEO_MINI_R = (425, 90, 24, 7)
 RING_GEOM = {
@@ -434,12 +481,12 @@ def _draw_ctx_tip(d, geom, tok: int, glow: float) -> None:
     cx, cy, r, th = geom
     pct = min(100.0, tok / sc.CTX_LIMIT * 100)
     ang = math.radians(-90 + pct / 100 * 360)
-    rr = r - th / 2  # средата на stroke-а
-    tx, ty = cx + rr * math.cos(ang), cy + rr * math.sin(ang)
+    rr = r + 0.5 - th / 2  # средата на stroke-а (непрекъснати координати, като _aa_ring)
+    tx, ty = cx + 0.5 + rr * math.cos(ang), cy + 0.5 + rr * math.sin(ang)
     rad = th * (0.45 + 0.2 * glow)
     base = _ctx_status_color(sc.status_for(tok))
     col = tuple(min(255, round(c + (255 - c) * 0.55 * glow)) for c in base)
-    d.ellipse([tx - rad, ty - rad, tx + rad, ty + rad], fill=col)
+    _aa_disk(d, tx, ty, rad, col)
 
 
 def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
@@ -551,10 +598,12 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
     # Голям CTX ring (показваната стойност — ring["ctx"]; hint-ът долу е по реалната)
     ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"])
     cx, cy, r, th = RING_GEOM["ctx"]["ctx"]
-    _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val, 48, ctx_col)
+    # „1000K" при 48px е 146px мастило, а дупката на пръстена е 141px
+    _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val,
+                   48 if len(ctx_val) <= 4 else 40, ctx_col)
     d.text((145, 55), "CTX", font=_font(FONT_BOLD, 16), fill=MUTED, anchor="ma")
 
-    # Slug + cap: разделен от долната част на пръстена (stroke extends to y≈285)
+    # Slug + cap: под долния ръб на пръстена (y=256)
     slug = sc.display_slug(session.project_slug) if session else "no session"
     d.text((145, 290), f"{slug[:18]}  /{sc.CTX_LIMIT // 1000}K",
            font=_font(FONT_BOLD, 12), fill=MUTED, anchor="ma")
@@ -589,8 +638,7 @@ BIG_DYN_REGIONS = {
     None: [  # calm: 3 ring-а ляво + cost panel дясно
         (28, 54, 122, 196),    # 5H ring + label + reset
         (152, 54, 248, 196),   # WK ring + label + reset
-        # CTX ring top-arc stroke стърчи на ~6px над bbox (PIL arc width центрирана
-        # на пътя) → y0 трябва да е ≤187 за да покрие (fresh-eyes F2).
+        # CTX ring: AA ресните стигат до r+1 (y=192), върхът на pulse-а — още ~2px.
         (82, 185, 198, 316),   # CTX ring + slug
         (302, 52, 470, 312),   # cost panel
     ],
