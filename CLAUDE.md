@@ -40,8 +40,8 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 | `CLAUDE_USAGE_SMALLTV_BRIGHTNESS` | `10` | −10..100 (SmallTV `/set?brt=`) |
 | `CLAUDE_USAGE_IDLE_MIN` | `30` | screensaver (и двата дисплея): off след N мин без активност в Claude Code сесия (CLI или Desktop) |
 | `CLAUDE_USAGE_SMALLTV_SLEEP_BRIGHTNESS` | `-10` | яркост на SmallTV в screensaver (черен кадър + тази яркост) |
-| `CLAUDE_USAGE_THEME` | `auto` | `light` / `dark` / `auto` (по час) |
-| `CLAUDE_USAGE_DAY_START` / `_DAY_END` | `7` / `19` | граници за auto theme |
+| `CLAUDE_USAGE_THEME` | `auto` | `light` / `dark` / `auto` (светла, докато слънцето е над хоризонта) |
+| `CLAUDE_USAGE_LAT` / `_LON` | `42.70` / `23.32` | локация за auto theme (София; изток +) |
 | `CLAUDE_USAGE_ALARM_PCT` | `95` | праг за червена аларма + рамка |
 | `CLAUDE_USAGE_SETTLE` | `4` | сек. чакане след replug (MCU boot) |
 

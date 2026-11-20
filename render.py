@@ -14,7 +14,7 @@ import calendar as _calmod
 import math
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 
 import numpy as np
@@ -157,17 +157,38 @@ def _card(d, box) -> None:
     d.rounded_rectangle(box, radius=12, fill=CARD, outline=CARD_BORDER, width=1)
 
 
-def theme_for_now() -> str:
-    """Активна тема: env CLAUDE_USAGE_THEME=light|dark|auto (default auto по час).
+_J2000 = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
+# Изгрев/залез = центърът на диска е 0.833° под хоризонта (рефракция + радиус на диска).
+_SUN_HORIZON_DEG = -0.833
 
-    Auto: светло между DAY_START и DAY_END (default 07–19), иначе тъмно.
+
+def _sun_altitude(when: datetime, lat: float, lon: float) -> float:
+    """Височина на слънцето в градуси (USNO приближение, ~1' точност). lon: изток +."""
+    d = (when - _J2000).total_seconds() / 86400
+    g = math.radians(357.529 + 0.98560028 * d)
+    q = 280.459 + 0.98564736 * d
+    lam = math.radians(q + 1.915 * math.sin(g) + 0.020 * math.sin(2 * g))
+    eps = math.radians(23.439 - 0.00000036 * d)
+    ra = math.atan2(math.cos(eps) * math.sin(lam), math.cos(lam))
+    dec = math.asin(math.sin(eps) * math.sin(lam))
+    hour_angle = math.radians(280.46061837 + 360.98564736629 * d + lon) - ra
+    phi = math.radians(lat)
+    return math.degrees(math.asin(math.sin(phi) * math.sin(dec)
+                                  + math.cos(phi) * math.cos(dec) * math.cos(hour_angle)))
+
+
+def theme_for_now() -> str:
+    """Активна тема: env CLAUDE_USAGE_THEME=light|dark|auto (default auto).
+
+    Auto: светло, докато слънцето е над хоризонта в CLAUDE_USAGE_LAT/_LON (default София).
     """
     mode = os.environ.get("CLAUDE_USAGE_THEME", "auto").lower()
     if mode in ("light", "dark"):
         return mode
-    start = int(os.environ.get("CLAUDE_USAGE_DAY_START", "7"))
-    end = int(os.environ.get("CLAUDE_USAGE_DAY_END", "19"))
-    return "light" if start <= datetime.now().hour < end else "dark"
+    lat = float(os.environ.get("CLAUDE_USAGE_LAT", "42.70"))
+    lon = float(os.environ.get("CLAUDE_USAGE_LON", "23.32"))
+    up = _sun_altitude(datetime.now(timezone.utc), lat, lon) > _SUN_HORIZON_DEG
+    return "light" if up else "dark"
 
 
 ALARM_PCT = int(os.environ.get("CLAUDE_USAGE_ALARM_PCT", "95"))  # праг за аларма
