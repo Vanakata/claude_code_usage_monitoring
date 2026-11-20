@@ -46,6 +46,11 @@ def _run_ccusage(*args: str) -> dict:
                    str(os.path.join(os.path.expanduser("~"), ".claude")))
     try:
         # На Windows ccusage е .cmd shim -> нужен е shell за изпълнение.
+        # CREATE_NO_WINDOW: собствена невидима конзола. На timeout се убива само shell-ът,
+        # а python чака node внука (той държи pipe-овете). Ако python бъде убит междувременно
+        # (watchdog, restart.ps1), node остава; закачен към конзолата на autostart task-а
+        # (conhost --headless живее до последния закачен процес), той държи task-а Running
+        # и IgnoreNew глътва рестарта.
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -53,6 +58,7 @@ def _run_ccusage(*args: str) -> dict:
             shell=(os.name == "nt"),
             timeout=30,
             env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except FileNotFoundError as exc:  # pragma: no cover - покрито от which() горе
         raise CcusageError(f"ccusage не може да се изпълни: {exc}") from exc
