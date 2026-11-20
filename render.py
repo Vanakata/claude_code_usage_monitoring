@@ -18,7 +18,7 @@ from datetime import datetime
 from functools import lru_cache
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 import ccusage_client as cc
 import session_client as sc
@@ -350,6 +350,10 @@ def _ctx_status_color(status) -> tuple:
     return MUTED
 
 
+WIN_5H_MIN = 5 * 60.0
+WIN_WK_MIN = 7 * 24 * 60.0
+
+
 def _elapsed_min(window, window_total_min: float):
     """Минути от началото на прозореца до now. Clipнато в [1, total_min]."""
     if window is None or window.resets_at is None:
@@ -477,6 +481,55 @@ def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
            font=_font(FONT_BOLD, 14), fill=TXT, anchor="rm")
 
 
+def _projected_pct(window, window_total_min: float):
+    """Линейна прогноза на % в момента на reset. None — първите 8% от прозореца
+    прогнозата е шум (5 мин на 5H стигат за „300%")."""
+    if window is None:
+        return None
+    el = _elapsed_min(window, window_total_min)
+    if el is None or el < 0.08 * window_total_min:
+        return None
+    return window.utilization * window_total_min / el
+
+
+def _draw_pace_panel(d, x0: int, y0: int, x1: int, y1: int, fh, wk) -> None:
+    """PACE: лентата е използваното, чертичката — изтеклото време от прозореца.
+    Лента отвъд чертичката = по този темп 100% идва преди reset. Вдясно — прогнозата."""
+    _card(d, [x0, y0, x1, y1])
+    pad = 12
+    d.text((x0 + pad, y0 + 16), "PACE", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
+    d.text((x1 - pad, y0 + 16), "at reset", font=_font(FONT_REG, 11), fill=MUTED, anchor="rm")
+    bx0, bx1 = x0 + pad + 26, x1 - pad - 50
+    track = Image.new("L", (bx1 - bx0 + 1, 9), 0)
+    ImageDraw.Draw(track).rounded_rectangle([0, 0, bx1 - bx0, 8], radius=4, fill=255)
+    y = y0 + 44
+    for label, win, total in (("5H", fh, WIN_5H_MIN), ("WK", wk, WIN_WK_MIN)):
+        d.text((x0 + pad, y), label, font=_font(FONT_BOLD, 12), fill=TXT, anchor="lm")
+        d.bitmap((bx0, y - 4), track, fill=RING_TRACK)
+        used = win.utilization if win else None
+        fw = (bx1 - bx0) * min(100.0, used) / 100.0 if used else 0
+        # Без минимална ширина (иначе ниското използване изглежда пред чертичката);
+        # късата лента се реже по маската на track-а, за да не стърчи от заобления му край.
+        if fw >= 1:
+            bar = Image.new("L", track.size, 0)
+            ImageDraw.Draw(bar).rounded_rectangle([0, 0, fw, 8], radius=min(4, int(fw // 2)),
+                                                  fill=255)
+            d.bitmap((bx0, y - 4), ImageChops.darker(track, bar), fill=_ring_color(used))
+        el = _elapsed_min(win, total)
+        if el is not None:
+            tx = bx0 + (bx1 - bx0) * el / total
+            d.line([tx, y - 8, tx, y + 8], fill=TXT, width=2)
+        proj = _projected_pct(win, total)
+        if proj is None:
+            s, col = "—", MUTED
+        elif round(proj) >= 100:
+            s, col = "100%+", DB_RED
+        else:
+            s, col = f"{proj:.0f}%", _ring_color(proj)
+        d.text((x1 - pad, y), s, font=_font(FONT_BOLD, 15), fill=col, anchor="rm")
+        y += 32
+
+
 # --- Layout-ове (big = Turing 480x320) ---
 
 # Геометрия на пръстените: mode -> ключ -> (cx, cy, r, th). Един източник за layout-а
@@ -530,7 +583,7 @@ def _draw_ctx_tip(d, geom, tok: int, glow: float) -> None:
 
 
 def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
-    """Calm: малки 3 ring-а ляво (5H, WK, CTX) + cost panel дясно.
+    """Calm: малки 3 ring-а ляво (5H, WK, CTX) + cost и PACE карти дясно.
 
     Без календар — WK reset е и без това в subtext-а на WK ring-а.
     """
@@ -550,8 +603,9 @@ def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     slug = sc.display_slug(session.project_slug) if session else "no session"
     d.text((cx, 305), slug[:22], font=_font(FONT_BOLD, 11), fill=MUTED, anchor="ma")
 
-    # Right side: cost panel
-    _draw_cost_panel(d, 300, 52, w - 10, h - 8, snap)
+    # Right side: cost горе, PACE в долния ъгъл
+    _draw_cost_panel(d, 300, 54, w - 10, 206, snap)
+    _draw_pace_panel(d, 300, 214, w - 10, h - 8, fh, wk)
 
 
 def _big_focus_rate(d, w: int, h: int, mode: str, window, win_pct, ring,
@@ -615,7 +669,7 @@ def _big_focus_5h(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None
         ("ctx", _ctx_mini_pct(ring["ctx"]), "CTX", ctx_sub),
     ]
     _big_focus_rate(d, w, h, "5h", fh, fh.utilization if fh else None, ring,
-                    "5H", 300.0, snap, mini)
+                    "5H", WIN_5H_MIN, snap, mini)
 
 
 def _big_focus_wk(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
@@ -627,7 +681,7 @@ def _big_focus_wk(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None
         ("ctx", _ctx_mini_pct(ring["ctx"]), "CTX", ctx_sub),
     ]
     _big_focus_rate(d, w, h, "wk", wk, wk.utilization if wk else None, ring,
-                    "WK", 7 * 24 * 60.0, snap, mini)
+                    "WK", WIN_WK_MIN, snap, mini)
 
 
 def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
@@ -675,12 +729,12 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
 # Съдържа (x0, y0, x1, y1) региони, които се обновяват на всеки tick.
 # При смяна на mode (pick_focus_mode върне различно) display.py форсира пълен redraw.
 BIG_DYN_REGIONS = {
-    None: [  # calm: 3 ring-а ляво + cost panel дясно
+    None: [  # calm: 3 ring-а ляво + cost и PACE карти дясно
         (28, 54, 122, 196),    # 5H ring + label + reset
         (152, 54, 248, 196),   # WK ring + label + reset
         # CTX ring: AA ресните стигат до r+1 (y=192), върхът на pulse-а — още ~2px.
         (82, 185, 198, 316),   # CTX ring + slug
-        (302, 52, 470, 312),   # cost panel
+        (302, 52, 470, 312),   # cost panel + PACE (чертичката на времето мърда всеки тик)
     ],
     "5h": [
         (46, 60, 244, 316),    # голям ring + ETA + reset
