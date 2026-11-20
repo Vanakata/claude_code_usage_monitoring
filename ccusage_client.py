@@ -21,6 +21,13 @@ from typing import List, Optional
 # 5-часовият прозорец на Claude billing блоковете.
 BLOCK_WINDOW = timedelta(hours=5)
 
+# Най-лошият случай на едно извикване: TIMEOUT + taskkill + drain ≈ 40s, далеч под
+# WATCHDOG_SEC в run.py.
+CCUSAGE_TIMEOUT_SEC = 30
+_DRAIN_SEC = 5
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 class CcusageError(RuntimeError):
     """ccusage липсва, гръмна или върна боклук."""
@@ -29,6 +36,35 @@ class CcusageError(RuntimeError):
 # --------------------------------------------------------------------------- #
 # subprocess + raw JSON
 # --------------------------------------------------------------------------- #
+def _kill_tree(proc: subprocess.Popen) -> str:
+    """Връща причината, ако taskkill не успя ("" иначе).
+
+    ccusage 20.x е node launcher, който пуска native binary и го чака:
+    Windows python -> cmd.exe -> node -> ccusage.exe, POSIX python -> node -> ccusage.
+    На Windows -> taskkill /T. Той не следва stale ParentProcessId: сирак, чийто мъртъв
+    родител е имал PID-а на proc, оцелява (проверено).
+    На POSIX proc.kill() убива само node; native child-ът остава сирак до края си
+    (таванът важи — drain-ът е с timeout).
+    """
+    failure = ""
+    if os.name == "nt":
+        try:
+            r = subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=_DRAIN_SEC,
+                creationflags=_NO_WINDOW,
+            )
+            if r.returncode != 0:
+                err = " ".join(r.stderr.decode("oem", errors="replace").split())[:200]
+                failure = f"taskkill код {r.returncode}: {err}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            failure = f"taskkill: {exc}"
+    proc.kill()
+    return failure
+
+
 def _run_ccusage(*args: str) -> dict:
     """Пуска `ccusage <args> --json` и връща парснатия JSON."""
     exe = shutil.which("ccusage")
@@ -46,33 +82,46 @@ def _run_ccusage(*args: str) -> dict:
                    str(os.path.join(os.path.expanduser("~"), ".claude")))
     try:
         # На Windows ccusage е .cmd shim -> нужен е shell за изпълнение.
-        # CREATE_NO_WINDOW: собствена невидима конзола. На timeout се убива само shell-ът,
-        # а python чака node внука (той държи pipe-овете). Ако python бъде убит междувременно
-        # (watchdog, restart.ps1), node остава; закачен към конзолата на autostart task-а
-        # (conhost --headless живее до последния закачен процес), той държи task-а Running
-        # и IgnoreNew глътва рестарта.
-        proc = subprocess.run(
+        # CREATE_NO_WINDOW: собствена невидима конзола. Ако python бъде убит, докато ccusage
+        # върви (watchdog, restart.ps1), node остава; закачен към конзолата на autostart
+        # task-а (conhost --headless живее до последния закачен процес), той държи task-а
+        # Running и IgnoreNew глътва рестарта.
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             shell=(os.name == "nt"),
-            timeout=30,
             env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=_NO_WINDOW,
         )
     except FileNotFoundError as exc:  # pragma: no cover - покрито от which() горе
         raise CcusageError(f"ccusage не може да се изпълни: {exc}") from exc
+
+    # Не subprocess.run(timeout=): на Windows той убива само cmd.exe и после чака
+    # pipe-овете на node без таван.
+    try:
+        stdout, stderr = proc.communicate(timeout=CCUSAGE_TIMEOUT_SEC)
     except subprocess.TimeoutExpired as exc:
-        raise CcusageError("ccusage не отговори за 30s") from exc
+        kill_failure = _kill_tree(proc)
+        try:
+            proc.communicate(timeout=_DRAIN_SEC)
+        except subprocess.TimeoutExpired:
+            raise CcusageError(
+                f"ccusage не отговори за {CCUSAGE_TIMEOUT_SEC}s, а след kill на дървото "
+                f"pipe-овете останаха отворени още {_DRAIN_SEC}s — жив процес сирак"
+                + (f" ({kill_failure})" if kill_failure else "")
+            ) from exc
+        raise CcusageError(f"ccusage не отговори за {CCUSAGE_TIMEOUT_SEC}s") from exc
 
     if proc.returncode != 0:
         raise CcusageError(
             f"ccusage {' '.join(args)} върна код {proc.returncode}: "
-            f"{proc.stderr.strip()[:200]}"
+            f"{stderr.strip()[:200]}"
         )
 
     try:
-        return json.loads(proc.stdout)
+        return json.loads(stdout)
     except json.JSONDecodeError as exc:
         raise CcusageError(f"невалиден JSON от ccusage: {exc}") from exc
 
