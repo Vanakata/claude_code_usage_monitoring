@@ -5,6 +5,12 @@
 # Ready и 10-минутният trigger вдига втори процес срещу същия COM порт.
 param([switch]$Stop)
 $ErrorActionPreference = 'Stop'
+# Без elevation CommandLine/ExecutablePath на elevated run.py (task-ът е Highest) идват
+# null -> филтърът долу не хваща нищо, спират се 0 процеса, а скриптът пише "Стартиран".
+$principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw "Пусни от elevated PowerShell (Run as administrator) - иначе run.py не се вижда и нищо не се рестартира."
+}
 $task = 'ClaudeUsageDisplay'
 $venv = Join-Path (Split-Path $PSScriptRoot -Parent) '.venv\'
 
@@ -31,4 +37,4 @@ while ((Get-ScheduledTask -TaskName $task).State -eq 'Running') {
     Start-Sleep -Milliseconds 500
 }
 Start-ScheduledTask -TaskName $task
-Write-Host "Стартиран. Лог: Get-Content work\run.log -Tail 15 -Wait"
+Write-Host "Стартиран. Лог: Get-Content work\run.log -Tail 15 -Wait -Encoding UTF8"
