@@ -123,22 +123,38 @@ def _tail_lines(path: Path, max_bytes: int = _TAIL_BYTES) -> List[str]:
     return [ln.decode("utf-8", errors="replace") for ln in data.splitlines() if ln.strip()]
 
 
-def _extract_usage(line: str) -> Optional[Tuple[int, Optional[str]]]:
-    """От JSONL ред → (context_input_tokens, model), ако е assistant reply с usage."""
+def _json_obj(line: str) -> Optional[dict]:
+    """JSONL ред → обект; None за невалиден JSON или не-обект.
+
+    Един такъв ред в опашката иначе хвърля от `.get` и гаси fetch() за всички сесии.
+    """
     try:
         obj = json.loads(line)
-    except json.JSONDecodeError:
+    except ValueError:
         return None
-    if obj.get("type") != "assistant":
+    return obj if isinstance(obj, dict) else None
+
+
+def _tokens(usage: dict, key: str) -> int:
+    """Брояч от usage; null / липсващ / не-int → 0."""
+    v = usage.get(key)
+    return v if isinstance(v, int) else 0
+
+
+def _extract_usage(line: str) -> Optional[Tuple[int, Optional[str]]]:
+    """От JSONL ред → (context_input_tokens, model), ако е assistant reply с usage."""
+    obj = _json_obj(line)
+    if obj is None or obj.get("type") != "assistant":
         return None
-    msg = obj.get("message") or {}
-    usage = msg.get("usage") or {}
-    if not usage:
+    msg = obj.get("message")
+    usage = msg.get("usage") if isinstance(msg, dict) else None
+    if not isinstance(usage, dict) or not usage:
         return None
-    total = (int(usage.get("input_tokens", 0))
-             + int(usage.get("cache_creation_input_tokens", 0))
-             + int(usage.get("cache_read_input_tokens", 0)))
-    return total, msg.get("model")
+    total = (_tokens(usage, "input_tokens")
+             + _tokens(usage, "cache_creation_input_tokens")
+             + _tokens(usage, "cache_read_input_tokens"))
+    model = msg.get("model")
+    return total, model if isinstance(model, str) else None
 
 
 def _is_compact_boundary(line: str) -> bool:
@@ -147,11 +163,8 @@ def _is_compact_boundary(line: str) -> bool:
     Всичко ПРЕДИ такъв ред е от старата сесия. Claude Code маркира summary-то
     с `isCompactSummary: true` (валидно и за ръчен `/compact`, и за auto-compact).
     """
-    try:
-        obj = json.loads(line)
-    except json.JSONDecodeError:
-        return False
-    return obj.get("isCompactSummary") is True
+    obj = _json_obj(line)
+    return obj is not None and obj.get("isCompactSummary") is True
 
 
 def _last_entry_ts(lines: List[str]) -> Optional[float]:
@@ -163,11 +176,8 @@ def _last_entry_ts(lines: List[str]) -> Optional[float]:
     """
     newest = None
     for line in lines:
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        ts = obj.get("timestamp") if isinstance(obj, dict) else None
+        obj = _json_obj(line)
+        ts = obj.get("timestamp") if obj is not None else None
         if isinstance(ts, str):
             try:
                 t = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
