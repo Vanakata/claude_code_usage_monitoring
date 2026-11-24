@@ -113,7 +113,7 @@ Turing-ската vendor app **`TURMO.exe`** (TURING MOnitor) auto-start-ва и
 ./.venv/Scripts/python.exe run.py    # върти: fetch -> render -> sleep
 ```
 
-Loop-ът обновява дисплея на всеки `CLAUDE_USAGE_INTERVAL` секунди (default 60). Преживява временни грешки (network/ccusage/usage — лог + пази стария кадър), reconnect-ва при serial проблем, и **убива TURMO.exe** ако се върне и грабне COM5. Token-ът се refresh-ва автоматично на 401 (виж `usage_client.refresh_token`).
+Loop-ът обновява дисплея на всеки `CLAUDE_USAGE_INTERVAL` секунди (default 15; `/usage` API-то се дърпа най-често на `CLAUDE_USAGE_API_INTERVAL` = 60 s). Преживява временни грешки (network/ccusage/usage — лог + пази стария кадър), reconnect-ва при serial проблем, и **убива TURMO.exe** ако се върне и грабне COM5. Token-ът се refresh-ва автоматично на 401 (виж `usage_client.refresh_token`).
 
 **Автостарт (Windows, на logon, elevated):** от **elevated** PowerShell:
 

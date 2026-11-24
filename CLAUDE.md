@@ -33,7 +33,7 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 | Var | Default | За какво |
 |---|---|---|
 | `CLAUDE_USAGE_TARGET` | `turing` | `turing` / `smalltv` / `both` |
-| `CLAUDE_USAGE_INTERVAL` | `60` | сек. между refresh-ите |
+| `CLAUDE_USAGE_INTERVAL` | `15` | сек. между refresh-ите (`/usage` API-то отделно — `CLAUDE_USAGE_API_INTERVAL`, 60) |
 | `CLAUDE_USAGE_COM_PORT` | `AUTO` | override; AUTO търси VID/PID `1A86:5722` |
 | `CLAUDE_USAGE_BRIGHTNESS` | `15` | 0–255 (Turing) |
 | `CLAUDE_USAGE_SMALLTV_IP` | _(auto)_ | Празно → auto-discovery по мрежата (`/set`=='FAIL' probe, кеш в `work/smalltv_ip.txt`). Задай ръчно само за да прескочиш scan-а. |
