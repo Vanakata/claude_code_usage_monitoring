@@ -450,10 +450,16 @@ def _draw_big_ring(d, cx: int, cy: int, r: int, th: int, pct, color,
            fill=center_color or TXT, anchor="mm")
 
 
-def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct,
-                     label: str, sub: str) -> None:
+_MINI_TEXT_INSET_PX = 3
+
+
+def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct, color,
+                     center: str, label: str, sub: str) -> None:
     """Side-bar gauge за focus mode (small WK/CTX в 5H focus и т.н.)."""
-    draw_ring(d, cx, cy, r, th, pct, pct_size=14)
+    _aa_ring(d, cx, cy, r, th, pct, RING_TRACK, color)
+    fit = 2 * (r - th - _MINI_TEXT_INSET_PX)
+    size = next((s for s in (14, 13, 12, 11, 10) if _font(FONT_BOLD, s).getlength(center) <= fit), 9)
+    d.text((cx, cy), center, font=_font(FONT_BOLD, size), fill=TXT, anchor="mm")
     d.text((cx, cy + r + 8), label, font=_font(FONT_BOLD, 11), fill=TXT, anchor="ma")
     if sub:
         d.text((cx, cy + r + 22), sub, font=_font(FONT_REG, 10), fill=MUTED, anchor="ma")
@@ -483,7 +489,8 @@ def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
     d.text((x1 - pad, y), block_s, font=_font(FONT_BOLD, 16), fill=TXT, anchor="rm")
     y += 20
     if block_proj is not None:
-        d.text((x0 + pad, y), "→ proj", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
+        # Roboto Mono няма „→" (излиза празно) — „›" го има
+        d.text((x0 + pad, y), "› proj", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
         # червено ако прогнозата надхвърли $200 (daily cap-а на Max x20 за месец)
         proj_col = DB_RED if block_proj > 200 else TXT
         d.text((x1 - pad, y), f"${block_proj:.0f}",
@@ -584,8 +591,20 @@ def _ctx_ring_look(tok):
     return min(100.0, tok / sc.CTX_LIMIT * 100), col, f"{tok // 1000}K"
 
 
-def _ctx_mini_pct(tok):
-    return (tok / sc.CTX_LIMIT) * 100 if tok is not None else None
+def _draw_minis(d, mode, ring, wins: dict) -> None:
+    """Двата mini gauge-а на focus mode: 5H/WK в % + reset, CTX в K токени."""
+    for key, label in (("5h", "5H"), ("wk", "WK"), ("ctx", "CTX")):
+        if key == mode:
+            continue
+        cx, cy, r, th = RING_GEOM[mode][key]
+        if key == "ctx":
+            pct, col, center = _ctx_ring_look(ring["ctx"])
+            sub = f"/{sc.CTX_LIMIT // 1000}K"
+        else:
+            pct, win = ring[key], wins[key]
+            col, center = _ring_color(pct), f"{pct:.0f}%" if pct is not None else "--"
+            sub = uc._fmt_delta(win.remaining()) if win else "—"
+        _draw_mini_gauge(d, cx, cy, r, th, pct, col, center, label, sub)
 
 
 def _draw_ctx_tip(d, geom, tok: int, glow: float) -> None:
@@ -630,8 +649,8 @@ def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
 
 
 def _big_focus_rate(d, w: int, h: int, mode: str, window, win_pct, ring,
-                    label: str, window_total_min: float, snap, mini_rings) -> None:
-    """Общ layout за focus_5h и focus_wk. `mini_rings` = списък (ключ,pct,label,sub).
+                    label: str, window_total_min: float, snap, wins: dict) -> None:
+    """Общ layout за focus_5h и focus_wk. `wins` = {"5h"|"wk": прозорец} за mini-тата.
 
     Голяма дъга ляво-център, ETA/reset отдолу, side bar с mini gauges + cost panel.
     `win_pct` е реалният % (ETA/аларма), `ring[mode]` — показваният в пръстена.
@@ -674,35 +693,21 @@ def _big_focus_rate(d, w: int, h: int, mode: str, window, win_pct, ring,
     rx0 = 300
     rx1 = w - 10
     # 2 малки gauges горе
-    for key, pct, lab, sub in mini_rings:
-        cx, cy, r, th = RING_GEOM[mode][key]
-        _draw_mini_gauge(d, cx, cy, r, th, pct, lab, sub)
+    _draw_minis(d, mode, ring, wins)
     # cost panel долу — отдолу под mini-те
     _draw_cost_panel(d, rx0, 160, rx1, h - 8, snap)
 
 
 def _big_focus_5h(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """5H focus: голям 5h gauge + ETA + страничен WK/CTX + cost."""
-    tok = session.tokens if session else None
-    ctx_sub = f"{tok // 1000}K" if tok is not None else "—"
-    mini = [
-        ("wk", ring["wk"], "WK", uc._fmt_delta(wk.remaining()) if wk else "—"),
-        ("ctx", _ctx_mini_pct(ring["ctx"]), "CTX", ctx_sub),
-    ]
     _big_focus_rate(d, w, h, "5h", fh, fh.utilization if fh else None, ring,
-                    "5H", WIN_5H_MIN, snap, mini)
+                    "5H", WIN_5H_MIN, snap, {"5h": fh, "wk": wk})
 
 
 def _big_focus_wk(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """WK focus: голям WK gauge + ETA (седмичен хоризонт) + страничен 5h/CTX + cost."""
-    tok = session.tokens if session else None
-    ctx_sub = f"{tok // 1000}K" if tok is not None else "—"
-    mini = [
-        ("5h", ring["5h"], "5H", uc._fmt_delta(fh.remaining()) if fh else "—"),
-        ("ctx", _ctx_mini_pct(ring["ctx"]), "CTX", ctx_sub),
-    ]
     _big_focus_rate(d, w, h, "wk", wk, wk.utilization if wk else None, ring,
-                    "WK", WIN_WK_MIN, snap, mini)
+                    "WK", WIN_WK_MIN, snap, {"5h": fh, "wk": wk})
 
 
 def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
@@ -735,14 +740,7 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
                font=_font(FONT_BOLD, 12), fill=DB_AMBER, anchor="mm")
 
     # Right side: mini 5H + WK + cost
-    mini = [
-        ("5h", "5H", fh),
-        ("wk", "WK", wk),
-    ]
-    for key, lab, win in mini:
-        cx, cy, r, th = RING_GEOM["ctx"][key]
-        _draw_mini_gauge(d, cx, cy, r, th, ring[key], lab,
-                         uc._fmt_delta(win.remaining()) if win else "—")
+    _draw_minis(d, "ctx", ring, {"5h": fh, "wk": wk})
     _draw_cost_panel(d, 300, 160, w - 10, h - 8, snap)
 
 
@@ -940,7 +938,8 @@ def render_smalltv_lenti(usage, snap, session=None, profile=None) -> Image.Image
     # --- header (пада под banner-а при alarm) ---
     if alarm:
         d.rectangle([15, 8, 225, 30], fill=L_RED)
-        d.text((21, 19), "■ LIMIT ALARM", font=fb(13), fill=L_BG, anchor="lm")
+        d.rectangle([21, 15, 28, 22], fill=L_BG)  # квадратчето е рисувано: „■" липсва в шрифта
+        d.text((34, 19), "LIMIT ALARM", font=fb(13), fill=L_BG, anchor="lm")
         names = [n for n, p in (("5H", fhp), ("WK", wkp))
                  if p is not None and p >= ALARM_PCT]
         d.text((219, 19), f"{'·'.join(names)} ≥ {ALARM_PCT}%",
