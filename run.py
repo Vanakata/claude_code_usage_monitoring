@@ -67,7 +67,7 @@ INTERVAL = int(os.environ.get("CLAUDE_USAGE_INTERVAL", "15"))
 API_INTERVAL = int(os.environ.get("CLAUDE_USAGE_API_INTERVAL", "60"))
 SETTLE_SECONDS = int(os.environ.get("CLAUDE_USAGE_SETTLE", "4"))  # MCU boot след replug
 # Screensaver (Turing + SmallTV, едно и също правило): screen off след IDLE_MIN минути
-# без активност в НИТО ЕДНА Claude Code сесия (CLI или Desktop — mtime на jsonl-ите).
+# без активност в НИТО ЕДНА Claude Code сесия (CLI или Desktop — sc.last_activity).
 # Преди беше нощ 22-07 + ccusage активен блок: гасеше докато още работиш вечер, а
 # ccusage гърми на някои машини и тогава второто правило изобщо не хващаше.
 IDLE_MIN = int(os.environ.get("CLAUDE_USAGE_IDLE_MIN", "30"))

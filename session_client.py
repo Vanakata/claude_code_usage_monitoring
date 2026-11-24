@@ -87,23 +87,19 @@ def _jsonls_with_mtime() -> List[Tuple[Path, float]]:
     return out
 
 
-def _find_latest_jsonl() -> Optional[Path]:
-    """Най-новия jsonl файл в ~/.claude/projects/**/*.jsonl (по mtime)."""
-    files = _jsonls_with_mtime()
-    return max(files, key=lambda fm: fm[1])[0] if files else None
-
-
 def last_activity() -> Optional[datetime]:
-    """Кога последно е писала НЯКОЯ Claude Code сесия (CLI или Desktop) — mtime на
-    най-новия jsonl. None ако няма сесии изобщо. Ползва се за screensaver-а.
+    """Кога последно е писала НЯКОЯ Claude Code сесия (CLI или Desktop) — най-новият
+    timestamp на запис (_last_entry_ts), като в fetch. None ако няма сесии изобщо.
+    Ползва се за screensaver-а: по mtime метаданните в стари сесии го будят.
     """
-    latest = _find_latest_jsonl()
-    if latest is None:
-        return None
-    try:
-        return datetime.fromtimestamp(latest.stat().st_mtime, timezone.utc)
-    except OSError:
-        return None
+    newest = None
+    for f, m in sorted(_jsonls_with_mtime(), key=lambda fm: fm[1], reverse=True):
+        # записът е писан преди mtime-а на файла си → по-старите файлове не могат да бият
+        if newest is not None and m <= newest:
+            break
+        at = _last_entry_ts(_tail_lines(f)) or m
+        newest = at if newest is None else max(newest, at)
+    return None if newest is None else datetime.fromtimestamp(newest, timezone.utc)
 
 
 def _tail_lines(path: Path, max_bytes: int = _TAIL_BYTES) -> List[str]:
