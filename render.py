@@ -565,12 +565,14 @@ def _draw_pace_panel(d, x0: int, y0: int, x1: int, y1: int, fh, wk) -> None:
             tx = bx0 + (bx1 - bx0) * el / total
             d.line([tx, y - 8, tx, y + 8], fill=TXT, width=2)
         proj = _projected_pct(win, total)
+        # Цветът е по риска да удариш лимита преди reset, не по праговете на използването:
+        # 76% при reset значи 24% резерв — това е teal, не amber.
         if proj is None:
             s, col = "—", MUTED
         elif round(proj) >= 100:
             s, col = "100%+", DB_RED
         else:
-            s, col = f"{proj:.0f}%", _ring_color(proj)
+            s, col = f"{proj:.0f}%", DB_AMBER if proj >= 90 else TEAL
         d.text((x1 - pad, y), s, font=_font(FONT_BOLD, 15), fill=col, anchor="rm")
         y += 32
 
@@ -631,6 +633,26 @@ def _draw_minis(d, mode, ring, wins: dict) -> None:
             col, center = _ring_color(pct), f"{pct:.0f}%" if pct is not None else "--"
             sub = uc._fmt_delta(win.remaining()) if win else "—"
         _draw_mini_gauge(d, cx, cy, r, th, pct, col, center, label, sub)
+
+
+def _draw_warn_tick(d, geom) -> None:
+    """Чертичка на CTX_WARN по CTX пръстена: 100% на дъгата е LIMIT, а hook-ът проговаря
+    на WARN. Минава през лентата и стърчи 3px навън (в маската на display: r+_MASK_PAD)."""
+    frac = sc.CTX_WARN / sc.CTX_LIMIT
+    if frac >= 1:
+        return
+    cx, cy, r, th = geom
+    ang = math.radians(-90 + frac * 360)
+    dx, dy = math.cos(ang), math.sin(ang)
+    ux, uy, r0, r1, half = cx + 0.5, cy + 0.5, r - 0.5 - th, r + 3.5, 1.0
+    pts = [(ux + dx * rr + s * dy * half, uy + dy * rr - s * dx * half)
+           for rr, s in ((r0, 1), (r1, 1), (r1, -1), (r0, -1))]
+    x0 = math.floor(min(p[0] for p in pts)) - 1
+    y0 = math.floor(min(p[1] for p in pts)) - 1
+    n = math.ceil(max(max(p[0] for p in pts) - x0, max(p[1] for p in pts) - y0)) + 2
+    m = Image.new("L", (n * _SS, n * _SS), 0)
+    ImageDraw.Draw(m).polygon([((x - x0) * _SS, (y - y0) * _SS) for x, y in pts], fill=255)
+    d.bitmap((x0, y0), m.reduce(_SS), fill=TXT)
 
 
 def _draw_ctx_tip(d, geom, tok: int, glow: float) -> None:
@@ -853,6 +875,7 @@ def render_dashboard(usage, snap, w: int, h: int,
             "ctx": _big_focus_ctx,
         }
         (dispatch.get(mode) or _big_calm)(d, w, h, usage, snap, session, fh, wk, ring)
+        _draw_warn_tick(d, RING_GEOM[mode]["ctx"])
         if ctx_tip is not None and ring["ctx"]:
             _draw_ctx_tip(d, RING_GEOM[mode]["ctx"], ring["ctx"], ctx_tip)
     else:  # 240x240 (SmallTV)
@@ -921,12 +944,14 @@ def _l_ctx_color(status) -> tuple:
     return {"critical": L_RED, "warn": L_AMBER, "safe": L_TEAL}.get(status, L_MUTED)
 
 
-def _lenti_bar(d, x, y, w, h, frac, color, red=False, cells=15, seg=4, gap=2) -> None:
+def _lenti_bar(d, x, y, w, h, frac, color, red=False, cells=15, seg=4, gap=2,
+               mark=None) -> None:
     """Segmented "лента": рамка + track фон + плътни сегменти до frac.
 
     Празната част е само тъмен track (без outline-нати клетки, за разлика от
     draw_segmented). Клетките се събират в (w-4)px съдържание: за w=92, cells=15
     (15·4 + 14·2 = 88 = 92-4). При смяна на ширината подай подходящ cells.
+    `mark` (0..1) — чертички над и под лентата в процепа преди клетката на mark.
     """
     border = L_REDBORDER if red else L_BORDER
     track = L_REDBG if red else L_TRACK
@@ -936,6 +961,10 @@ def _lenti_bar(d, x, y, w, h, frac, color, red=False, cells=15, seg=4, gap=2) ->
     for i in range(filled):
         cx0 = ix + i * (seg + gap)
         d.rectangle([cx0, iy, cx0 + seg - 1, iy + ih - 1], fill=color)
+    if mark is not None:
+        mx = ix + round(mark * cells) * (seg + gap) - gap // 2
+        d.line([mx, y - 4, mx, y - 1], fill=L_MUTED, width=1)
+        d.line([mx, y + h, mx, y + h + 3], fill=L_MUTED, width=1)
 
 
 def render_smalltv_lenti(usage, snap, session=None, profile=None) -> Image.Image:
@@ -992,6 +1021,7 @@ def render_smalltv_lenti(usage, snap, session=None, profile=None) -> Image.Image
     # 5H/WK subtext = колко остава до reset на брояча; CTX = лимит (или RESTART при crit).
     ctx_col = _l_ctx_color(ctx_status)
     ctx_frac = min(1.0, tok / max(sc.CTX_LIMIT, 1)) if tok is not None else 0.0
+    ctx_warn = sc.CTX_WARN / sc.CTX_LIMIT if sc.CTX_WARN < sc.CTX_LIMIT else None
     ctx_val = f"{tok // 1000}K" if tok is not None else "--"
     if critical:
         ctx_sub = "RESTART"
@@ -1010,7 +1040,8 @@ def render_smalltv_lenti(usage, snap, session=None, profile=None) -> Image.Image
     ]
     for (label, frac, color, val, sub, sub_red), y in zip(specs, rows_y):
         d.text((10, y - 6), label, font=fb(16), fill=L_MUTED, anchor="lm")
-        _lenti_bar(d, 44, y - 16, 92, 16, frac, color, red=(color == L_RED))
+        _lenti_bar(d, 44, y - 16, 92, 16, frac, color, red=(color == L_RED),
+                   mark=ctx_warn if label == "CTX" else None)
         vcol = L_TXT if color == L_TEAL else color
         d.text((232, y - 4), val, font=fb(30), fill=vcol, anchor="rm")
         if sub:
