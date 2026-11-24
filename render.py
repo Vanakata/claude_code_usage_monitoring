@@ -608,6 +608,15 @@ def _ctx_ring_look(tok):
     return min(100.0, tok / sc.CTX_LIMIT * 100), col, f"{tok // 1000}K"
 
 
+def session_label(session, maxlen: int) -> str:
+    """'usage-monitoring +2' в maxlen знака: slug-ът се реже, „+N" (още активни) остава."""
+    if not session:
+        return "no session"
+    more = f" +{session.others}" if session.others else ""
+    slug, room = sc.display_slug(session.project_slug), max(2, maxlen - len(more))
+    return (slug if len(slug) <= room else slug[:room - 1] + "…") + more
+
+
 def _draw_minis(d, mode, ring, wins: dict) -> None:
     """Двата mini gauge-а на focus mode: 5H/WK в % + reset, CTX в K токени."""
     for key, label in (("5h", "5H"), ("wk", "WK"), ("ctx", "CTX")):
@@ -657,8 +666,8 @@ def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     cx, cy, r, th = geo["ctx"]
     ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"])
     _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val, 24, ctx_col)
-    slug = sc.display_slug(session.project_slug) if session else "no session"
-    d.text((cx, 305), slug[:22], font=_font(FONT_BOLD, 11), fill=MUTED, anchor="ma")
+    d.text((cx, 305), session_label(session, 22), font=_font(FONT_BOLD, 11), fill=MUTED,
+           anchor="ma")
 
     # Right side: cost горе, PACE в долния ъгъл
     _draw_cost_panel(d, 300, 54, w - 10, 206, snap)
@@ -741,8 +750,7 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
     d.text((145, 55), "CTX", font=_font(FONT_BOLD, 16), fill=MUTED, anchor="ma")
 
     # Slug + cap: под долния ръб на пръстена (y=256)
-    slug = sc.display_slug(session.project_slug) if session else "no session"
-    d.text((145, 290), f"{slug[:18]}  /{sc.CTX_LIMIT // 1000}K",
+    d.text((145, 290), f"{session_label(session, 19)}  /{sc.CTX_LIMIT // 1000}K",
            font=_font(FONT_BOLD, 12), fill=MUTED, anchor="ma")
 
     # Action hint — долу, под slug-а
@@ -772,7 +780,9 @@ BIG_DYN_REGIONS = {
         (28, 54, 122, 196),    # 5H ring + label + reset
         (152, 54, 248, 196),   # WK ring + label + reset
         # CTX ring: AA ресните стигат до r+1 (y=192), върхът на pulse-а — още ~2px.
-        (82, 185, 198, 316),   # CTX ring + slug
+        # Slug-ът е до 22 знака по 7px (154px около x=140), опашките на буквите — до y=319.
+        # По-тесен регион оставя части от стария slug при смяна на сесията.
+        (60, 185, 220, 320),   # CTX ring + slug
         (302, 52, 470, 312),   # cost panel + PACE (чертичката на времето мърда всеки тик)
     ],
     "5h": [
@@ -953,7 +963,6 @@ def render_smalltv_lenti(usage, snap, session=None, profile=None) -> Image.Image
     tok = session.tokens if session else None
     ctx_status = sc.status_for(tok) if tok is not None else None
     models = snap.block.models if snap and snap.block else []
-    slug = sc.display_slug(session.project_slug) if session else "no session"
 
     breaches = alarm_breaches(usage)      # 5H/WK ≥ ALARM_PCT
     alarm = bool(breaches)
@@ -973,9 +982,10 @@ def render_smalltv_lenti(usage, snap, session=None, profile=None) -> Image.Image
         hy, dy, rows_y = 17, 28, (66, 134, 202)
 
     age = usage_age_label(usage)
-    d.text((10, hy), (">_ " + slug)[:14 if age else 20], font=fb(12), fill=L_TXT, anchor="lm")
-    d.text((230, hy), f"DATA {age} OLD" if age else model_label(models).upper(),
-           font=fb(10), fill=L_AMBER, anchor="rm")
+    right = f"DATA {age} OLD" if age else model_label(models).upper()
+    room = int((230 - fb(10).getlength(right) - 8 - 10) // fb(12).getlength("x")) - 3  # „>_ "
+    d.text((10, hy), ">_ " + session_label(session, room), font=fb(12), fill=L_TXT, anchor="lm")
+    d.text((230, hy), right, font=fb(10), fill=L_AMBER, anchor="rm")
     d.line([10, dy, 230, dy], fill=L_BORDER, width=1)
 
     # --- 3 gauge ленти: label + лента + голямо число + под него countdown/лимит ---

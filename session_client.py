@@ -1,12 +1,13 @@
 #!/usr/bin/env python
 """Data layer за context tokens на активната Claude Code сесия.
 
-Намира най-recently modified jsonl в ~/.claude/projects/**, парсва последния
-assistant reply и извлича usage → context input tokens
-(input_tokens + cache_creation_input_tokens + cache_read_input_tokens).
+За всеки jsonl в ~/.claude/projects/*/ с запис до CONTEND_SEC (по timestamp-а на
+записите, не по mtime) парсва последния assistant reply и извлича usage → context
+input tokens (input_tokens + cache_creation_input_tokens + cache_read_input_tokens).
 Това е точно каквото `/context` показва (context прозорецът за следващия prompt).
+Показва се най-пълният от тях; `others` казва колко още се състезават.
 
-Ако mtime > STALE_AFTER_SEC → връща None (не е активна сесия → на дисплея "--").
+Няма запис до STALE_AFTER_SEC → None (няма активна сесия → на дисплея "--").
 Threshold-ите (WARN / LIMIT) са в input tokens и параметризирани през env.
 """
 from __future__ import annotations
@@ -23,6 +24,9 @@ PROJECTS_DIR = HOME / ".claude" / "projects"
 
 # По-стара от това = "мълчи" (не активна сесия за kill-restart сигнала).
 STALE_AFTER_SEC = int(os.environ.get("CLAUDE_USAGE_SESSION_STALE", "300"))  # 5 min
+# За „най-пълната" се състезават само сесиите, писали толкова скоро: приключена сесия
+# (след /handoff) спира да пише, а иначе би държала „HANDOFF NOW" до STALE_AFTER_SEC.
+CONTEND_SEC = 90
 
 # Prag-овете са aligned с oss-skills/context-budget-watch hook-а: той калибрира
 # threshold = p25 на наблюдените compact_boundary.preTokens (clamp 150K..900K,
@@ -65,25 +69,28 @@ class SessionCtx:
     tokens: int              # input tokens за следващия prompt = /context
     project_slug: str        # jsonl parent dir (Claude Code slug на репото)
     session_id: str          # jsonl uuid
-    updated_at: datetime     # mtime на jsonl-а (последна активност)
+    updated_at: datetime     # последна активност (виж _last_entry_ts)
     model: Optional[str]     # модел на последния reply, ако имаме
+    others: int = 0          # още активни сесии освен показаната (виж fetch)
+
+
+def _jsonls_with_mtime() -> List[Tuple[Path, float]]:
+    """Всички jsonl в ~/.claude/projects/*/ с mtime (без subagent-ите в подпапките)."""
+    if not PROJECTS_DIR.is_dir():
+        return []
+    out = []
+    for f in PROJECTS_DIR.glob("*/*.jsonl"):
+        try:
+            out.append((f, f.stat().st_mtime))
+        except OSError:
+            continue
+    return out
 
 
 def _find_latest_jsonl() -> Optional[Path]:
     """Най-новия jsonl файл в ~/.claude/projects/**/*.jsonl (по mtime)."""
-    if not PROJECTS_DIR.is_dir():
-        return None
-    latest: Optional[Path] = None
-    latest_mtime = 0.0
-    for f in PROJECTS_DIR.glob("*/*.jsonl"):
-        try:
-            m = f.stat().st_mtime
-        except OSError:
-            continue
-        if m > latest_mtime:
-            latest_mtime = m
-            latest = f
-    return latest
+    files = _jsonls_with_mtime()
+    return max(files, key=lambda fm: fm[1])[0] if files else None
 
 
 def last_activity() -> Optional[datetime]:
@@ -106,9 +113,12 @@ def _tail_lines(path: Path, max_bytes: int = _TAIL_BYTES) -> List[str]:
     except OSError:
         return []
     start = max(0, size - max_bytes)
-    with path.open("rb") as fh:
-        fh.seek(start)
-        data = fh.read()
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            data = fh.read()
+    except FileNotFoundError:  # изтрит между glob и open — не бива да гаси и другите сесии
+        return []
     # ако сме зачукнали среден ред — изхвърляме първия непълен
     if start > 0:
         i = data.find(b"\n")
@@ -148,8 +158,59 @@ def _is_compact_boundary(line: str) -> bool:
     return obj.get("isCompactSummary") is True
 
 
+def _last_entry_ts(lines: List[str]) -> Optional[float]:
+    """Най-новият `timestamp` в опашката, epoch секунди. None ако няма.
+
+    Mtime не е активност: Claude Code дописва в стари сесии метаданни без timestamp
+    (`last-prompt`, `cost-state`, …) часове и дни по-късно. Максимумът, не последният
+    ред: някои редове (`hook_success`, `stop_hook_summary`) идват със заден timestamp.
+    """
+    newest = None
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        ts = obj.get("timestamp") if isinstance(obj, dict) else None
+        if isinstance(ts, str):
+            try:
+                t = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            newest = t if newest is None else max(newest, t)
+    return newest
+
+
 def fetch() -> Optional[SessionCtx]:
-    """Контекст на най-recently активния Claude Code session. None ако stale.
+    """Най-пълният контекст сред сесиите, писали до CONTEND_SEC. None ако няма активна.
+
+    Най-пълната е тази, която иска handoff. Ако никоя не е писала толкова скоро —
+    последно писалата до STALE_AFTER_SEC. `others` = колко още се състезават.
+    Активността е по timestamp-а на записите (_last_entry_ts); mtime само пресява.
+    """
+    now = datetime.now(timezone.utc).timestamp()
+    recent = []
+    for f, m in _jsonls_with_mtime():
+        if now - m > STALE_AFTER_SEC:
+            continue
+        lines = _tail_lines(f)
+        at = _last_entry_ts(lines) or m
+        if now - at <= STALE_AFTER_SEC:
+            recent.append((f, at, lines))
+    if not recent:
+        return None
+    contenders = ([r for r in recent if now - r[1] <= CONTEND_SEC]
+                  or [max(recent, key=lambda r: r[1])])
+    ctxs = [c for c in (_read_ctx(*r) for r in contenders) if c]
+    if not ctxs:
+        return None
+    top = max(ctxs, key=lambda c: (c.tokens, c.updated_at))
+    top.others = len(ctxs) - 1
+    return top
+
+
+def _read_ctx(path: Path, at: float, lines: List[str]) -> Optional[SessionCtx]:
+    """Контекстът на една сесия от опашката (`lines`) на jsonl-а ѝ; `at` — последна активност.
 
     Обхожда опашката назад и връща usage-а на **най-новия assistant reply**.
     Ако удари `/compact` граница ПРЕДИ такъв reply → контекстът е току-що ресетнат,
@@ -157,18 +218,9 @@ def fetch() -> Optional[SessionCtx]:
     прозорец (между /compact и първия нов reply) рапортуваме 0, иначе дисплеят виси
     на стария връх и "не се занулява" след compact.
     """
-    latest = _find_latest_jsonl()
-    if latest is None:
-        return None
-    try:
-        mtime = latest.stat().st_mtime
-    except OSError:
-        return None
-    updated_at = datetime.fromtimestamp(mtime, timezone.utc)
-    if (datetime.now(timezone.utc) - updated_at).total_seconds() > STALE_AFTER_SEC:
-        return None
+    updated_at = datetime.fromtimestamp(at, timezone.utc)
     compacted = False
-    for line in reversed(_tail_lines(latest)):
+    for line in reversed(lines):
         if not compacted and _is_compact_boundary(line):
             # Прекрачихме compact граница без да сме намерили нов reply → reset.
             # Продължаваме само за да вземем модела (за хедъра) от стария reply.
@@ -180,14 +232,14 @@ def fetch() -> Optional[SessionCtx]:
         tokens, model = parsed
         return SessionCtx(
             tokens=0 if compacted else tokens,
-            project_slug=latest.parent.name,
-            session_id=latest.stem,
+            project_slug=path.parent.name,
+            session_id=path.stem,
             updated_at=updated_at,
             model=model,
         )
     if compacted:
         # compact граница, но нямаме дори стар reply в опашката за модела → пак reset
-        return SessionCtx(0, latest.parent.name, latest.stem, updated_at, None)
+        return SessionCtx(0, path.parent.name, path.stem, updated_at, None)
     return None
 
 
@@ -224,7 +276,7 @@ def _cli() -> int:
         return 1
     kb = ctx.tokens / 1000
     print(f"CTX: {kb:.1f}K tokens  ({status_for(ctx.tokens)})")
-    print(f"session: {ctx.session_id}")
+    print(f"session: {ctx.session_id}  (+{ctx.others} други активни)")
     print(f"project: {ctx.project_slug} → {display_slug(ctx.project_slug)}")
     print(f"model:   {ctx.model or '--'}")
     print(f"updated: {ctx.updated_at.astimezone():%Y-%m-%d %H:%M:%S}")
