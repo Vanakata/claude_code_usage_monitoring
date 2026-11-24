@@ -52,11 +52,16 @@ def bar_color(pct) -> tuple:
 
 
 def model_label(models) -> str:
-    """['claude-opus-4-8'] -> 'Opus 4.8'. При няколко — най-силния (opus>sonnet>haiku)."""
+    """['claude-opus-4-8'] -> 'Opus 4.8'. При няколко — най-силния (opus>sonnet>haiku).
+
+    При равенство (opus-4-7 + opus-4-8) не зависи от реда на ccusage: display.py
+    сравнява етикета за пълен кадър и иначе би мигал всеки тик.
+    """
     if not models:
         return "--"
     rank = {"opus": 0, "sonnet": 1, "haiku": 2}
-    top = min(models, key=lambda m: next((v for k, v in rank.items() if k in m), 9))
+    top = min(sorted(models, reverse=True),
+              key=lambda m: next((v for k, v in rank.items() if k in m), 9))
     fam = next((k for k in rank if k in top), None)
     nums = re.findall(r"\d+", top)
     if fam and len(nums) >= 2:

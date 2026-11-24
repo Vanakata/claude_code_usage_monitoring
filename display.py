@@ -74,7 +74,7 @@ WIDTH, HEIGHT = 320, 480  # portrait dims; landscape -> 480x320 след SetOrie
 
 # Динамични региони — render_mod.BIG_DYN_REGIONS ги дава по mode (calm/5h/wk/ctx).
 # Използваме ги за инкрементален redraw — пълен кадър само при mode-change,
-# ден/тема/аларма/email промени.
+# ден/тема/аларма/email/модел промени.
 
 # Запас извън външния ръб на пръстена, който dirty rect маската още хваща. Върхът на
 # pulse-а стига до r+0.15*th; с растеризацията на PIL 4 px изпускаха единични пиксели.
@@ -165,7 +165,7 @@ def _plan_sweeps(prev_mode, mode, need_full: bool, shown: dict, prev_sid,
     - влизане в ctx focus: CTX тръгва от показаното досега (calm пръстен или mini);
     - иначе, без пълен кадър: скок >= SWEEP_MIN_DELTA от показаното (и надолу).
     CTX анимира само в същата сесия: друг session_id е друг контекст, не движение.
-    Пълен кадър извън влизане във focus (ден/тема/аларма/email/събуждане) е instant.
+    Пълен кадър извън влизане във focus (ден/тема/аларма/email/модел/събуждане) е instant.
     """
     plan = {}
     entered = prev_mode != mode
@@ -285,8 +285,8 @@ def connect(port: str = COM_PORT) -> LcdCommRevA:
 def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     """Dashboard рендер (480x320), инкрементален -> без насичане.
 
-    Пълен кадър се рисува при connect, смяна на ден/тема/аларма/email и **смяна
-    на focus mode** (calm↔5h/wk/ctx). Иначе — само динамичните региони за
+    Пълен кадър се рисува при connect, смяна на ден/тема/аларма/email/модел и
+    **смяна на focus mode** (calm↔5h/wk/ctx). Иначе — само динамичните региони за
     активния mode (render_mod.BIG_DYN_REGIONS[mode]). След кадъра пръстен, който
     е скочил (виж _plan_sweeps), „дотичва" до новата стойност (_sweep). Pulse-ът
     на върха на CTX дъгата се решава тук, а фазите му между тиковете рисува animate().
@@ -300,6 +300,9 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     # email + mismatch флаг са в header-а (статичен регион) -> смяна на акаунта ИЛИ
     # поява/изчезване на разминаването (червено "!") иска пълен redraw
     email = (profile.email, bool(profile.mismatch_email)) if profile else None
+    # етикетът на модела също е в статичния header
+    models = snap.block.models if snap and snap.block else []
+    model = render_mod.model_label(models)
     # connect или събуждане от screensaver -> показаното досега не важи (няма sweep)
     fresh = not getattr(lcd, "_dash_base", False)
     real = render_mod.ring_values(usage, session)
@@ -309,6 +312,9 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
                  or getattr(lcd, "_dash_theme", "init") != theme
                  or alarm_now or getattr(lcd, "_dash_alarm", False) != alarm_now
                  or getattr(lcd, "_dash_email", "init") != email
+                 # snap=None (ccusage timeout) не е смяна на модела — иначе всеки
+                 # timeout и възстановяване биха дали по два пълни кадъра
+                 or (snap is not None and getattr(lcd, "_dash_model", "init") != model)
                  or prev_mode != mode)
     shown = {} if fresh else getattr(lcd, "_dash_shown", {})
     prev_sid = None if fresh else getattr(lcd, "_dash_sid", None)
@@ -334,6 +340,7 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
         lcd._dash_theme = theme
         lcd._dash_alarm = alarm_now
         lcd._dash_email = email
+        lcd._dash_model = model
         lcd._dash_mode = mode
     else:
         for box in render_mod.BIG_DYN_REGIONS.get(mode, []):
