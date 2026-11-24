@@ -193,6 +193,21 @@ def theme_for_now() -> str:
 
 ALARM_PCT = int(os.environ.get("CLAUDE_USAGE_ALARM_PCT", "95"))  # праг за аларма
 
+# 429 ритъмът нормално държи /usage до ~3 мин стар; кешът се ползва до 12h, а кадърът
+# изглежда еднакво свеж. Над този праг header-ът казва колко са стари процентите.
+STALE_SHOW_MIN = 5
+
+
+def usage_age_label(usage):
+    """'14m' / '1h05m' / '1d 3h' — възрастта на /usage, ако е над STALE_SHOW_MIN; иначе None."""
+    if usage is None:
+        return None
+    age = datetime.now(timezone.utc) - usage.generated_at
+    mins = int(age.total_seconds() // 60)
+    if mins < STALE_SHOW_MIN:
+        return None
+    return f"{mins}m" if mins < 60 else uc._fmt_delta(age)
+
 # --- Focus mode thresholds (hysteresis — enter > exit за да не мига при осцилация) ---
 # Когато метрика прекоси ENTER, Turing сменя на focus layout за тая метрика.
 # Остава там докато не падне под EXIT. Приоритет: 5H > CTX > WK (5H е най-критичен
@@ -413,20 +428,22 @@ def _fmt_eta_short(mins):
 
 
 def _draw_big_header(d, w: int, hh: int, hdr_fill, alarm: bool, breaches,
-                     models, profile) -> None:
-    """Общ header за всички big modes (calm + focus)."""
+                     models, profile, age) -> None:
+    """Общ header за всички big modes (calm + focus). `age` — виж usage_age_label."""
     d.rectangle([0, 0, w, hh], fill=hdr_fill)
     cy = hh // 2
     if alarm:
         _warn_tri(d, 24, cy, 10)
         d.text((44, cy), "LIMIT  " + "  ".join(breaches),
                font=_font(FONT_BOLD, 18), fill=(255, 255, 255), anchor="lm")
-        d.text((w - 14, cy), model_label(models),
+        d.text((w - 14, cy), f"{age} old" if age else model_label(models),
                font=_font(FONT_BOLD, 15), fill=(255, 235, 235), anchor="rm")
         return
     d.line([12, hh, w - 12, hh], fill=DIVIDER, width=1)
-    _aa_disk(d, 19.5, cy + 0.5, 5, ACCENT)
-    d.text((32, cy), "CLAUDE USAGE", font=_font(FONT_BOLD, 16), fill=HEADER_TXT, anchor="lm")
+    # заглавието не носи информация -> мястото му е за възрастта на данните (HDR_TITLE)
+    _aa_disk(d, 19.5, cy + 0.5, 5, DB_AMBER if age else ACCENT)
+    d.text((32, cy), f"DATA {age} OLD" if age else "CLAUDE USAGE", font=_font(FONT_BOLD, 16),
+           fill=DB_AMBER if age else HEADER_TXT, anchor="lm")
     if profile and profile.email:
         d.text((w // 2 + 20, cy), model_label(models),
                font=_font(FONT_BOLD, 15), fill=ACCENT, anchor="mm")
@@ -747,8 +764,11 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
 # Dynamic regions по mode — display.py ги ползва за инкрементален redraw.
 # Съдържа (x0, y0, x1, y1) региони, които се обновяват на всеки tick.
 # При смяна на mode (pick_focus_mode върне различно) display.py форсира пълен redraw.
+# Заглавието на header-а (точка + „CLAUDE USAGE" / „DATA 14m OLD") — до модела (x≥215).
+HDR_TITLE = (8, 4, 214, 40)
 BIG_DYN_REGIONS = {
     None: [  # calm: 3 ring-а ляво + cost и PACE карти дясно
+        HDR_TITLE,
         (28, 54, 122, 196),    # 5H ring + label + reset
         (152, 54, 248, 196),   # WK ring + label + reset
         # CTX ring: AA ресните стигат до r+1 (y=192), върхът на pulse-а — още ~2px.
@@ -756,16 +776,19 @@ BIG_DYN_REGIONS = {
         (302, 52, 470, 312),   # cost panel + PACE (чертичката на времето мърда всеки тик)
     ],
     "5h": [
+        HDR_TITLE,
         (46, 60, 244, 316),    # голям ring + ETA + reset
         (316, 60, 454, 150),   # mini gauges WK/CTX
         (302, 160, 470, 312),  # cost panel
     ],
     "wk": [
+        HDR_TITLE,
         (46, 60, 244, 316),
         (316, 60, 454, 150),
         (302, 160, 470, 312),
     ],
     "ctx": [
+        HDR_TITLE,
         (46, 60, 244, 320),    # голям CTX ring + slug (y=290) + action hint (y=304..318)
         (316, 60, 454, 150),   # mini 5H/WK
         (302, 160, 470, 312),  # cost panel
@@ -810,7 +833,8 @@ def render_dashboard(usage, snap, w: int, h: int,
         return _font(FONT_REG, size)
 
     if big:
-        _draw_big_header(d, w, 44, hdr_fill, alarm, breaches, models, profile)
+        _draw_big_header(d, w, 44, hdr_fill, alarm, breaches, models, profile,
+                         usage_age_label(usage))
         ring = ring_values(usage, session)
         ring.update(ring_override or {})
         dispatch = {
@@ -948,8 +972,10 @@ def render_smalltv_lenti(usage, snap, session=None, profile=None) -> Image.Image
     else:  # critical вече няма strip → същото разстояние като normal
         hy, dy, rows_y = 17, 28, (66, 134, 202)
 
-    d.text((10, hy), (">_ " + slug)[:20], font=fb(12), fill=L_TXT, anchor="lm")
-    d.text((230, hy), model_label(models).upper(), font=fb(10), fill=L_AMBER, anchor="rm")
+    age = usage_age_label(usage)
+    d.text((10, hy), (">_ " + slug)[:14 if age else 20], font=fb(12), fill=L_TXT, anchor="lm")
+    d.text((230, hy), f"DATA {age} OLD" if age else model_label(models).upper(),
+           font=fb(10), fill=L_AMBER, anchor="rm")
     d.line([10, dy, 230, dy], fill=L_BORDER, width=1)
 
     # --- 3 gauge ленти: label + лента + голямо число + под него countdown/лимит ---
