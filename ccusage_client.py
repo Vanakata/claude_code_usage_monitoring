@@ -223,8 +223,13 @@ def fetch_snapshot() -> Snapshot:
     blocks_json = _run_ccusage("blocks")
     daily_json = _run_ccusage("daily")
 
-    block = _parse_active_block(blocks_json, now)
-    daily = _parse_daily(daily_json, now)
+    # Без това поле с null/грешен тип излита покрай run._snapshot (хваща само
+    # CcusageError) и убива loop-а за двата дисплея.
+    try:
+        block = _parse_active_block(blocks_json, now)
+        daily = _parse_daily(daily_json, now)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise CcusageError(f"неочакван JSON от ccusage: {exc!r}") from exc
     return Snapshot(
         has_active_block=block is not None,
         block=block,
