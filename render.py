@@ -472,7 +472,7 @@ def _draw_big_ring(d, cx: int, cy: int, r: int, th: int, pct, color,
            fill=center_color or TXT, anchor="mm")
 
 
-_MINI_TEXT_INSET_PX = 3
+_MINI_TEXT_INSET_PX = 5
 
 
 def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct, color,
@@ -480,11 +480,11 @@ def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct, color,
     """Side-bar gauge за focus mode (small WK/CTX в 5H focus и т.н.)."""
     _aa_ring(d, cx, cy, r, th, pct, RING_TRACK, color)
     fit = 2 * (r - th - _MINI_TEXT_INSET_PX)
-    size = next((s for s in (14, 13, 12, 11, 10) if _font(FONT_BOLD, s).getlength(center) <= fit), 9)
+    size = next((s for s in range(20, 9, -1) if _font(FONT_BOLD, s).getlength(center) <= fit), 9)
     d.text((cx, cy), center, font=_font(FONT_BOLD, size), fill=TXT, anchor="mm")
-    d.text((cx, cy + r + 8), label, font=_font(FONT_BOLD, 11), fill=TXT, anchor="ma")
+    d.text((cx, cy + r + 5), label, font=_font(FONT_BOLD, 12), fill=TXT, anchor="ma")
     if sub:
-        d.text((cx, cy + r + 22), sub, font=_font(FONT_REG, 10), fill=MUTED, anchor="ma")
+        d.text((cx, cy + r + 18), sub, font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
 
 
 def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
@@ -588,8 +588,10 @@ def _draw_pace_panel(d, x0: int, y0: int, x1: int, y1: int, fh, wk) -> None:
 # и за анимацията в display.py (dirty rects по пръстен). PIL рисува stroke-а НАВЪТРЕ
 # от bbox-а: външен ръб r, вътрешен r-th+1.
 _GEO_BIG = (145, 168, 88, 18)  # долният ръб y=256 — под него редовете reset/ETA (270, 288)
-_GEO_MINI_L = (345, 90, 24, 7)
-_GEO_MINI_R = (425, 90, 24, 7)
+# Mini-тата пълнят дясната колона (x 302..470 с маската r+_MASK_PAD на display.py),
+# под тях етикет + sub до y≈153, cost картата е от y=160.
+_GEO_MINI_L = (343, 88, 36, 9)
+_GEO_MINI_R = (427, 88, 36, 9)
 RING_GEOM = {
     None: {"5h": (75, 110, 40, 10), "wk": (200, 110, 40, 10), "ctx": (140, 245, 52, 12)},
     "5h": {"5h": _GEO_BIG, "wk": _GEO_MINI_L, "ctx": _GEO_MINI_R},
@@ -815,19 +817,19 @@ BIG_DYN_REGIONS = {
     "5h": [
         HDR_TITLE,
         (46, 60, 244, 316),    # голям ring + ETA + reset
-        (316, 60, 454, 150),   # mini gauges WK/CTX
+        (302, 46, 470, 156),   # mini gauges WK/CTX (маската на пръстена + етикет/sub)
         (302, 160, 470, 312),  # cost panel
     ],
     "wk": [
         HDR_TITLE,
         (46, 60, 244, 316),
-        (316, 60, 454, 150),
+        (302, 46, 470, 156),
         (302, 160, 470, 312),
     ],
     "ctx": [
         HDR_TITLE,
         (46, 60, 244, 320),    # голям CTX ring + slug (y=290) + action hint (y=304..318)
-        (316, 60, 454, 150),   # mini 5H/WK
+        (302, 46, 470, 156),   # mini 5H/WK
         (302, 160, 470, 312),  # cost panel
     ],
 }
