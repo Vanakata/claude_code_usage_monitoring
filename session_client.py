@@ -142,13 +142,17 @@ def _tokens(usage: dict, key: str) -> int:
 
 
 def _extract_usage(line: str) -> Optional[Tuple[int, Optional[str]]]:
-    """От JSONL ред → (context_input_tokens, model), ако е assistant reply с usage."""
+    """От JSONL ред → (context_input_tokens, model), ако е assistant reply с usage.
+
+    `<synthetic>` reply-ите (API грешка, прекъсване, …) не са измерване — usage-ът им
+    е нулев и иначе сваля CTX на 0K до следващия истински reply.
+    """
     obj = _json_obj(line)
     if obj is None or obj.get("type") != "assistant":
         return None
     msg = obj.get("message")
     usage = msg.get("usage") if isinstance(msg, dict) else None
-    if not isinstance(usage, dict) or not usage:
+    if not isinstance(usage, dict) or not usage or msg.get("model") == "<synthetic>":
         return None
     total = (_tokens(usage, "input_tokens")
              + _tokens(usage, "cache_creation_input_tokens")
