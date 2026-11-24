@@ -74,26 +74,35 @@ class SessionCtx:
     others: int = 0          # още активни сесии освен показаната (виж fetch)
 
 
-def _jsonls_with_mtime() -> List[Tuple[Path, float]]:
-    """Всички jsonl в ~/.claude/projects/*/ с mtime (без subagent-ите в подпапките)."""
+_SESSIONS = "*/*.jsonl"
+# subagent-и и workflow агенти: <slug>/<sid>/subagents/[workflows/wf_*/]agent-*.jsonl
+# (без journal.jsonl на workflow-а: няма timestamp, би будил само по mtime)
+_SUBAGENTS = "*/*/subagents/**/agent-*.jsonl"
+
+
+def _jsonls_with_mtime(*patterns: str) -> List[Tuple[Path, float]]:
+    """jsonl-ите в ~/.claude/projects по patterns (default: само сесиите) с mtime."""
     if not PROJECTS_DIR.is_dir():
         return []
     out = []
-    for f in PROJECTS_DIR.glob("*/*.jsonl"):
-        try:
-            out.append((f, f.stat().st_mtime))
-        except OSError:
-            continue
+    for pattern in patterns or (_SESSIONS,):
+        for f in PROJECTS_DIR.glob(pattern):
+            try:
+                out.append((f, f.stat().st_mtime))
+            except OSError:
+                continue
     return out
 
 
 def last_activity() -> Optional[datetime]:
-    """Кога последно е писала НЯКОЯ Claude Code сесия (CLI или Desktop) — най-новият
-    timestamp на запис (_last_entry_ts), като в fetch. None ако няма сесии изобщо.
-    Ползва се за screensaver-а: по mtime метаданните в стари сесии го будят.
+    """Кога последно е писала НЯКОЯ Claude Code сесия (CLI или Desktop) или неин
+    subagent — най-новият timestamp на запис (_last_entry_ts), като в fetch. None ако
+    няма сесии изобщо. Ползва се за screensaver-а: по mtime метаданните в стари сесии
+    го будят, а дълъг subagent държи главния транскрипт без нови записи с часове.
     """
     newest = None
-    for f, m in sorted(_jsonls_with_mtime(), key=lambda fm: fm[1], reverse=True):
+    files = _jsonls_with_mtime(_SESSIONS, _SUBAGENTS)
+    for f, m in sorted(files, key=lambda fm: fm[1], reverse=True):
         # записът е писан преди mtime-а на файла си → по-старите файлове не могат да бият
         if newest is not None and m <= newest:
             break
