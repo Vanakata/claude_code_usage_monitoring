@@ -43,9 +43,11 @@ def _hook_threshold() -> int:
     """Калибрирания warn-prag от context-budget hook-cache. Fallback FLOOR."""
     try:
         data = json.loads(HOOK_CACHE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):  # иначе AttributeError при import → run.py не тръгва
+            return HOOK_FLOOR
         t = int(data.get("threshold") or HOOK_FLOOR)
         return max(HOOK_FLOOR, t)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, OverflowError):
         return HOOK_FLOOR
 
 
@@ -122,7 +124,7 @@ def _tail_lines(path: Path, max_bytes: int = _TAIL_BYTES) -> List[str]:
         with path.open("rb") as fh:
             fh.seek(start)
             data = fh.read()
-    except FileNotFoundError:  # изтрит между glob и open — не бива да гаси и другите сесии
+    except OSError:  # изтрит между glob и open / заключен — не бива да гаси и другите сесии
         return []
     # ако сме зачукнали среден ред — изхвърляме първия непълен
     if start > 0:

@@ -88,7 +88,8 @@ def _should_sleep(now: datetime) -> bool:
     """
     try:
         last = sc.last_activity()
-    except Exception:
+    except Exception as exc:
+        print(f"[run] screensaver: last_activity недостъпен: {exc!r}", file=sys.stderr)
         return False
     if last is None:
         return True  # няма нито една сесия -> няма какво да гледаш
