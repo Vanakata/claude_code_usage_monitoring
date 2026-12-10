@@ -975,16 +975,17 @@ def _account_line(profile, account):
 
     `account` е статусът на числата ('match' / 'mismatch' / 'unknown', както
     `account.status` в usage_cache.json) или None, ако caller-ът не го подава.
-    Без profile (fetch-ът пада, нови credentials) името на акаунта не се знае ->
-    „? account". Разминаване -> червено „!", незнаен статус -> кехлибарено „?".
+    Разминаване -> червено „!" (и без profile — статусът идва от локални файлове, не
+    от profile fetch-а). Без profile (fetch-ът пада, нови credentials) името на акаунта
+    не се знае -> „? account". Незнаен статус -> кехлибарено „? account" БЕЗ email: при
+    смяна на login / след рестарт email-ът е на новия акаунт, а числата може да са на
+    стария, така че името би излъгало.
     """
     email = profile.email if profile else ""
-    if not email:
+    if account == "mismatch" or (profile and profile.mismatch_email):
+        return "! ", email or "account", DB_RED
+    if not email or account == "unknown":
         return "? ", "account", DB_AMBER
-    if profile.mismatch_email or account == "mismatch":
-        return "! ", email, DB_RED
-    if account == "unknown":
-        return "? ", email, DB_AMBER
     return "", email, MUTED
 
 

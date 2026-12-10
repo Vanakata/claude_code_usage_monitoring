@@ -37,13 +37,17 @@ def _snap(models=("claude-sonnet-4-6",)):
 class _Rec:
     """ImageDraw, който рисува истински и пази всеки text() — (текст, цвят)."""
 
-    def __init__(self, img, mode=None, log=None):
+    def __init__(self, img, mode=None, log=None, boxes=None):
         self._d = _REAL_DRAW(img, mode)
         self._log = log
+        self._boxes = boxes
 
     def text(self, xy, text, *args, **kwargs):
         if self._log is not None:
             self._log.append((text, kwargs.get("fill")))
+        if self._boxes is not None:  # (текст, bbox) — за проверка на застъпване
+            opts = {k: v for k, v in kwargs.items() if k in ("font", "anchor")}
+            self._boxes.append((text, self._d.textbbox(xy, text, **opts)))
         return self._d.text(xy, text, *args, **kwargs)
 
     def __getattr__(self, name):
@@ -144,9 +148,36 @@ class SmallAccountTest(unittest.TestCase):
         log = self._log(profile=_profile(), account="mismatch")
         self.assertIn(("! dev@example.com", render.DB_RED), log)
 
-    def test_unknown_status_is_amber_question(self):
+    def test_unknown_status_is_amber_question_without_the_email(self):
+        # Н2: email-ът може да е на новия login, а числата — на стария
         log = self._log(profile=_profile(), account="unknown")
-        self.assertIn(("? dev@example.com", render.DB_AMBER), log)
+        self.assertIn(("? account", render.DB_AMBER), log)
+        self.assertNotIn("dev@example.com", [t for t, _ in log])
+
+    def test_mismatch_without_profile_is_red_bang_not_question(self):
+        # Н1: известното разминаване не бива да става „не знам"
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                log = self._log(mode, profile=None, account="mismatch")
+                self.assertIn(("! account", render.DB_RED), log)
+                self.assertNotIn(("? account", render.DB_AMBER), log)
+
+    def test_nothing_but_the_account_goes_below_its_top(self):
+        # Н4: реалните текстове (reset/ETA/HANDOFF/sub на mini), не константите
+        limit = render.SMALL_ACCOUNT_Y - 8
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                img_log = []
+                with mock.patch.dict(os.environ, {"CLAUDE_USAGE_THEME": "dark"}), \
+                        mock.patch.object(ImageDraw, "Draw",
+                                          lambda im, m=None: _Rec(im, m, None, img_log)):
+                    render.render_dashboard(_usage(10, 10), _snap(),
+                                            240, 240, profile=_profile(),
+                                            session=_session(sc.CTX_LIMIT + 1_000),
+                                            mode=mode, account="match")
+                low = [(t, b) for t, b in img_log
+                       if b[3] > limit and t != "dev@example.com"]
+                self.assertEqual(low, [])
 
     def test_no_profile_says_unknown_account(self):
         for mode in self.MODES:
@@ -332,6 +363,29 @@ class SmallTvAccountStatusTest(unittest.TestCase):
                                   lambda u, active: calls.append(active) or "mismatch"):
             self.assertEqual(self.tv._account_status(_usage(10, 10)), "mismatch")
         self.assertEqual(calls, ["uuid-active"])
+
+    def test_real_chain_new_token_is_unknown(self):
+        # Н4: без mock на current_status — token ≠ _numbers_token -> unknown -> „?"
+        usage = _usage(10, 10)
+        usage.account_uuid = "uuid-active"
+        with mock.patch.object(self.tv.pc, "active_account",
+                               lambda: ("uuid-active", "dev@example.com")), \
+                mock.patch.object(self.tv.uc, "_read_token", lambda: "new-token"), \
+                mock.patch.object(self.tv.uc, "_numbers_token", "hash-of-old-token"):
+            status = self.tv._account_status(usage)
+        self.assertEqual(status, "unknown")
+        _, log = _texts(usage, _snap(), _session(50_000), profile=_profile(), account=status)
+        self.assertIn(("? account", render.DB_AMBER), log)
+
+    def test_real_chain_same_token_other_account_is_mismatch(self):
+        usage = _usage(10, 10)
+        usage.account_uuid = "uuid-old"
+        key = self.tv.uc._token_key("tok")
+        with mock.patch.object(self.tv.pc, "active_account",
+                               lambda: ("uuid-active", "dev@example.com")), \
+                mock.patch.object(self.tv.uc, "_read_token", lambda: "tok"), \
+                mock.patch.object(self.tv.uc, "_numbers_token", key):
+            self.assertEqual(self.tv._account_status(usage), "mismatch")
 
     def test_error_is_unknown_not_match(self):
         def boom(*_a):
