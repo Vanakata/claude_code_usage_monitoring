@@ -46,8 +46,9 @@ JPEG_QUALITY = 90
 BRIGHTNESS = int(os.environ.get("CLAUDE_USAGE_SMALLTV_BRIGHTNESS", "10"))
 # Screensaver: SmallTV няма истински ScreenOff -> черен кадър + минимална яркост.
 SLEEP_BRIGHTNESS = int(os.environ.get("CLAUDE_USAGE_SMALLTV_SLEEP_BRIGHTNESS", "-10"))
-# Изглед: 'lenti' (segmented ленти + footer; default) или 'rings' (дублирани 5H/WK).
-MODE = os.environ.get("CLAUDE_USAGE_SMALLTV_MODE", "lenti").lower()
+# Изглед: 'dash' (Turing layout-ът, свит до 240×240 — пръстени + focus mode; default),
+# 'lenti' (terminal segmented ленти) или 'rings' (стария дублиран 5H/WK).
+MODE = os.environ.get("CLAUDE_USAGE_SMALLTV_MODE", "dash").lower()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BG_240 = os.path.join(HERE, "assets", "background_240.png")
@@ -62,6 +63,7 @@ class SmallTvError(RuntimeError):
 
 
 _bg = None
+_focus_mode = None  # hysteresis state за 'dash' (като lcd._focus_mode на Turing)
 
 
 def _bg_img() -> Image.Image:
@@ -216,12 +218,18 @@ def render(_handle, usage, snap, session=None) -> None:
     Profile (email/org) се чете на всеки tick през pc.get_profile() — реагира
     на `claude login` без рестарт. Mtime-кешът прави това евтино (без HTTP при
     непроменени credentials).
-    Изгледът е по `CLAUDE_USAGE_SMALLTV_MODE`: 'lenti' (default) е terminal изгледът
-    от Claude Design handoff-а — 3 segmented ленти (5H/WK/CTX) + footer TODAY/BURN/
-    RESET, critical strip + alarm рамка. 'rings' връща стария дублиран 5H/WK изглед.
+    Изгледът е по `CLAUDE_USAGE_SMALLTV_MODE`: 'dash' (default) е Turing layout-ът,
+    свит до 240×240 — calm (5H/WK + CTX) или focus (голям пръстен + 2 mini), със
+    същата hysteresis и auto тема. 'lenti' е terminal изгледът от Claude Design
+    handoff-а (3 segmented ленти). 'rings' връща стария дублиран 5H/WK изглед.
     """
+    global _focus_mode
     profile = pc.get_profile()
-    if MODE == "rings":
+    if MODE == "dash":
+        _focus_mode = render_mod.pick_focus_mode(usage, session, _focus_mode)
+        frame = render_mod.render_smalltv_dash(usage, snap, session=session,
+                                               profile=profile, mode=_focus_mode)
+    elif MODE == "rings":
         frame = render_mod.render_smalltv(usage, snap, _bg_img(), profile=profile)
     else:
         frame = render_mod.render_smalltv_lenti(usage, snap, session=session, profile=profile)
