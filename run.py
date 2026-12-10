@@ -369,12 +369,11 @@ def _loop(drivers) -> int:
             # всяко викане отменя предното -> броим само текущата итерация
             faulthandler.dump_traceback_later(WATCHDOG_SEC, exit=True)
             now_m = time.monotonic()
+            fresh = False
             if now_m >= next_fetch:
                 try:
                     last_usage = uc.fetch_usage()
-                    # account (uuid от token-а на числата + статус) влиза в кеша при
-                    # всеки fetch — външните консуматори не гадаят по стар [profile] ред
-                    uc.save_cache(last_usage, active_uuid=pc.active_account()[0])
+                    fresh = True
                     penalty = 0
                     next_fetch = now_m + API_INTERVAL
                 except uc.UsageError as exc:
@@ -393,6 +392,11 @@ def _loop(drivers) -> int:
                 print(f"[run] кешът е {uc._fmt_delta(age)} стар — рисувам '--' "
                       f"вместо замразени числа", file=sys.stderr)
                 last_usage = None
+            if last_usage is not None:
+                # account (uuid от token-а на числата + статус) влиза в кеша при всеки
+                # fetch, а status-ът се пресмята на ВСЕКИ цикъл (и в 429 backoff) —
+                # смяна на login насред изчакването не оставя стар `match` на диска
+                uc.sync_cache(last_usage, pc.active_account()[0], fresh)
             snap = _snapshot()
             session = _session()
             if any(drv.shows_session_cost for drv in drivers):

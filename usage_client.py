@@ -199,29 +199,49 @@ def _get_usage(token: str) -> dict:
     return _get_json(USAGE_URL, token)
 
 
+def _token_key(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 # (sha256 на token-а, account uuid) от последния УСПЕШЕН lookup. Token-ът не сменя
 # акаунта си -> същият token = същият акаунт, без нова заявка. Профилът се пита
 # само когато token-ът е друг (refresh/login), не на всеки цикъл. Само в паметта.
 _account_memo: Optional[tuple[str, str]] = None
+# (sha256 на token-а, monotonic) на последния ПРОВАЛЕН lookup. При постоянен 403/429
+# от profile иначе всеки успешен /usage fetch вика и profile — двойни заявки към
+# bucket-а, който се дели с Claude Code UI-то, плюс до 15 s timeout на цикъл.
+_account_fail: Optional[tuple[str, float]] = None
+PROFILE_RETRY_SEC = 600  # провален lookup за същия token -> пак най-рано след 10 мин
 
 
 def _account_of(token: str) -> str:
     """account uuid на ТОЗИ token; "" при грешка (fail-soft — числата са валидни).
 
-    Никога не връща UUID от предишен token: при неуспех е „неизвестен“, а
-    следващият цикъл опитва пак (мемото пази само успехи).
+    Никога не връща UUID от предишен token: при неуспех е „неизвестен“. Същият
+    token се пита пак най-рано след PROFILE_RETRY_SEC; нов token — веднага.
+    Отговор с неочаквана форма (масив, `account` низ, `uuid` число) е неуспех,
+    не exception — иначе AttributeError минава покрай `except UsageError` в run.py
+    и събаря loop-а.
     """
-    global _account_memo
-    key = hashlib.sha256(token.encode()).hexdigest()
+    global _account_memo, _account_fail
+    key = _token_key(token)
     if _account_memo and _account_memo[0] == key:
         return _account_memo[1]
+    if (_account_fail and _account_fail[0] == key
+            and time.monotonic() - _account_fail[1] < PROFILE_RETRY_SEC):
+        return ""
     try:
-        uuid = ((_get_json(PROFILE_URL, token).get("account") or {}).get("uuid") or "")
+        data = _get_json(PROFILE_URL, token)
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
-        return ""  # HTTPError е URLError; ValueError = счупен JSON
-    if uuid:
+        data = None  # HTTPError е URLError; ValueError = счупен JSON
+    acc = data.get("account") if isinstance(data, dict) else None
+    uuid = acc.get("uuid") if isinstance(acc, dict) else None
+    if isinstance(uuid, str) and uuid:
         _account_memo = (key, uuid)
-    return uuid
+        _account_fail = None
+        return uuid
+    _account_fail = (key, time.monotonic())
+    return ""
 
 
 def account_status(token_uuid: str, active_uuid: str) -> str:
@@ -232,6 +252,43 @@ def account_status(token_uuid: str, active_uuid: str) -> str:
     if not token_uuid or not active_uuid:
         return "unknown"
     return "match" if token_uuid == active_uuid else "mismatch"
+
+
+# sha256 на token-а, с който е дошъл последният УСПЕШЕН fetch. Само в паметта — на
+# диска не отива. None след старт: числата от disk кеша не можем да вържем към
+# текущия token, докато не мине свеж fetch.
+_numbers_token: Optional[str] = None
+# status-ът, записан последно в кеша от sync_cache (за да пишем само при промяна)
+_written_status: Optional[str] = None
+
+
+def current_status(u: Usage, active_uuid: str) -> str:
+    """status на числата в `u` към СЕГА, не към момента на fetch-а.
+
+    Token-ът в credentials е друг от този на числата (login, refresh, или още
+    няма свеж fetch след старт) -> 'unknown': не знаем дали числата са на новия
+    акаунт. Иначе — сверка на акаунта на числата с активния.
+    """
+    try:
+        key = _token_key(_read_token())
+    except UsageError:
+        return "unknown"
+    if _numbers_token is None or key != _numbers_token:
+        return "unknown"
+    return account_status(u.account_uuid, active_uuid)
+
+
+def sync_cache(u: Usage, active_uuid: str, fresh: bool) -> None:
+    """Пише кеша след свеж fetch, а иначе — само ако status-ът се е сменил.
+
+    Вика се на ВСЕКИ цикъл, вкл. по време на 429 backoff (до ~30 мин): без това
+    смяна на login насред изчакването оставяше на диска стария `status: match`
+    за числа от предишния акаунт.
+    """
+    global _written_status
+    status = current_status(u, active_uuid)
+    if (fresh or status != _written_status) and save_cache(u, status=status):
+        _written_status = status
 
 
 def fetch_usage() -> Usage:
@@ -268,6 +325,8 @@ def fetch_usage() -> Usage:
 
     # идентичността от СЪЩИЯ token, с който дойдоха числата — не от profile кеша,
     # който се пре-дърпва по друг такт и може да е от предишен login
+    global _numbers_token
+    _numbers_token = _token_key(token)
     now = datetime.now(timezone.utc)
     account = _account_of(token)
     return Usage(
@@ -279,11 +338,12 @@ def fetch_usage() -> Usage:
     )
 
 
-def save_cache(u: Usage, active_uuid: str = "") -> None:
+def save_cache(u: Usage, active_uuid: str = "", status: Optional[str] = None) -> bool:
     """Персистира fetch-а на диска (атомарно). Fail-soft — кешът е bonus.
 
     `account` е за външните консуматори: uuid на token-а на числата + статус срещу
-    `active_uuid` (oauthAccount от ~/.claude.json) към момента на fetch-а.
+    `active_uuid` (oauthAccount от ~/.claude.json). `status` идва наготово от
+    sync_cache (той знае и дали token-ът се е сменил). True = записано.
     """
     def _win(w: UsageWindow) -> dict:
         return {"utilization": w.utilization,
@@ -293,7 +353,7 @@ def save_cache(u: Usage, active_uuid: str = "") -> None:
             "generated_at": u.generated_at.isoformat(),
             "account": {"uuid": u.account_uuid or None,
                         "checked_at": checked.isoformat() if checked else None,
-                        "status": account_status(u.account_uuid, active_uuid)}}
+                        "status": status or account_status(u.account_uuid, active_uuid)}}
     try:
         os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
         tmp = CACHE_PATH + ".tmp"
@@ -301,7 +361,8 @@ def save_cache(u: Usage, active_uuid: str = "") -> None:
             json.dump(data, f)
         os.replace(tmp, CACHE_PATH)
     except OSError:
-        pass
+        return False
+    return True
 
 
 def load_cache() -> Optional[Usage]:

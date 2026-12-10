@@ -122,14 +122,21 @@ def _check_mismatch(p: Profile) -> None:
     uuid, email = active_account()
     bad = bool(uuid and p.account_uuid and uuid != p.account_uuid)
     p.mismatch_email = email if bad else ""
-    state = f"{'bad' if bad else 'ok'}|{p.account_uuid}|{uuid if bad else ''}"
+    # празна страна (няма ~/.claude.json/oauthAccount или profile без uuid) е
+    # „не знам“, не „съвпадат“
+    kind = "bad" if bad else ("ok" if uuid and p.account_uuid else "unknown")
+    state = f"{kind}|{p.account_uuid}|{uuid if bad else ''}"
     if state != _warned:
         if bad:
             print(f"[profile] ВНИМАНИЕ: token-ът е на {p.email}, а Claude Code показва "
                   f"{email} като активен — екранът е за {p.email}. Оправя се с /login.",
                   file=sys.stderr)
+        elif kind == "unknown":
+            why = "няма активен акаунт в ~/.claude.json" if not uuid else "profile-ът е без uuid"
+            print(f"[profile] не мога да сверя акаунтите ({why})", file=sys.stderr)
         else:
-            print(f"[profile] акаунтите пак съвпадат ({p.email})", file=sys.stderr)
+            # без имейла: редът излиза при всеки старт (и рестарт от watchdog-а)
+            print("[profile] акаунтите пак съвпадат", file=sys.stderr)
         _warned = state
 
 
