@@ -6,14 +6,18 @@
 
 Архитектура:
     ccusage blocks/daily --json  ->  parse  ->  Snapshot
+    ccusage session --id --json  ->  SessionCostCache  ->  Snapshot.session_cost
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import FrozenSet, List, Optional
@@ -27,6 +31,11 @@ CCUSAGE_TIMEOUT_SEC = 30
 _DRAIN_SEC = 5
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# Цената на активна сесия расте с всеки ход, а `ccusage session` е ~2.5 s при тик от 15 s.
+SESSION_COST_REFRESH_SEC = 60
+# Id-то идва от име на файл и отива в команда, пусната през cmd.exe (shell=True).
+_SESSION_ID = re.compile(r"[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 
 
 class CcusageError(RuntimeError):
@@ -153,6 +162,13 @@ class DailySnapshot:
     week_unpriced: bool = False
 
 
+@dataclass(frozen=True)
+class SessionCost:
+    cost_usd: float
+    total_tokens: int
+    models: FrozenSet[str]      # моделите с токени
+
+
 @dataclass
 class Snapshot:
     has_active_block: bool
@@ -160,6 +176,12 @@ class Snapshot:
     daily: DailySnapshot
     generated_at: datetime
     unpriced_models: FrozenSet[str] = frozenset()
+    session_cost: Optional[SessionCost] = None    # на показаната сесия
+
+    @property
+    def session_unpriced(self) -> bool:
+        return (self.session_cost is not None
+                and not self.unpriced_models.isdisjoint(self.session_cost.models))
 
 
 # --------------------------------------------------------------------------- #
@@ -170,7 +192,11 @@ def _parse_iso(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
 
-_BREAKDOWN_TOKENS = ("inputTokens", "outputTokens", "cacheCreationTokens", "cacheReadTokens")
+_TOKEN_FIELDS = ("inputTokens", "outputTokens", "cacheCreationTokens", "cacheReadTokens")
+
+
+def _tokens(row: dict) -> int:
+    return sum(int(row.get(k) or 0) for k in _TOKEN_FIELDS)
 
 
 def _unpriced_in(days: List[dict]) -> FrozenSet[str]:
@@ -183,8 +209,7 @@ def _unpriced_in(days: List[dict]) -> FrozenSet[str]:
     return frozenset(
         m.get("modelName", "?")
         for d in days for m in d.get("modelBreakdowns") or []
-        if sum(int(m.get(k) or 0) for k in _BREAKDOWN_TOKENS) > 0
-        and float(m.get("cost") or 0) <= 0
+        if _tokens(m) > 0 and float(m.get("cost") or 0) <= 0
     )
 
 
@@ -271,6 +296,69 @@ def fetch_snapshot() -> Snapshot:
         generated_at=now,
         unpriced_models=unpriced,
     )
+
+
+def _parse_session(session_json: dict) -> SessionCost:
+    """`ccusage session --id <sid> --json`.
+
+    Сумата е `totalCost`: `costUSD` на редовете в `entries` е винаги 0.0 (поле за
+    показване). `--id` брои и subagent-ите и workflow агентите на сесията (сверено
+    по токени с транскриптите, ccusage 20.0.14).
+    """
+    return SessionCost(
+        cost_usd=float(session_json["totalCost"]),
+        total_tokens=int(session_json["totalTokens"]),
+        models=frozenset(e.get("model", "?") for e in session_json.get("entries") or []
+                         if _tokens(e) > 0),
+    )
+
+
+def _fetch_session_cost(session_id: str) -> SessionCost:
+    if not _SESSION_ID.fullmatch(session_id):
+        raise CcusageError(f"session id, който не е uuid: {session_id[:60]!r}")
+    session_json = _run_ccusage("session", "--id", session_id)
+    if session_json is None:
+        # Показваната сесия винаги има reply с usage: ccusage чете друга папка с проекти.
+        raise CcusageError(f"ccusage не познава сесия {session_id} (CLAUDE_CONFIG_DIR?)")
+    try:
+        return _parse_session(session_json)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise CcusageError(f"неочакван JSON от ccusage session: {exc!r}") from exc
+
+
+@dataclass
+class _CachedCost:
+    mtime: Optional[float] = None
+    fetched_at: float = float("-inf")
+    cost: Optional[SessionCost] = None
+
+
+class SessionCostCache:
+    """Цената на сесиите, кеширана по session id и mtime на транскриптите.
+
+    Активна сесия мени mtime на всеки ход: ccusage се вика най-много веднъж на
+    SESSION_COST_REFRESH_SEC за сесия, а нова сесия — веднага. Показваната сесия се
+    сменя между паралелните, затова се помнят последните MAX_SESSIONS. След грешка
+    сесията пази последната добра цена и пробва пак след SESSION_COST_REFRESH_SEC.
+    """
+
+    MAX_SESSIONS = 8
+
+    def __init__(self):
+        self._entries: "OrderedDict[str, _CachedCost]" = OrderedDict()
+
+    def get(self, session_id: str, mtime: float) -> Optional[SessionCost]:
+        entry = self._entries.setdefault(session_id, _CachedCost())
+        self._entries.move_to_end(session_id)
+        if len(self._entries) > self.MAX_SESSIONS:
+            self._entries.popitem(last=False)
+        now = time.monotonic()
+        if mtime == entry.mtime or now - entry.fetched_at < SESSION_COST_REFRESH_SEC:
+            return entry.cost
+        entry.fetched_at, entry.mtime = now, None
+        entry.cost = _fetch_session_cost(session_id)
+        entry.mtime = mtime
+        return entry.cost
 
 
 # --------------------------------------------------------------------------- #

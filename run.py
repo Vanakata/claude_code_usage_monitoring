@@ -151,6 +151,21 @@ def _snapshot():
         return None
 
 
+_SESSION_COSTS = cc.SessionCostCache()
+
+
+def _attach_session_cost(snap, session) -> None:
+    """Цената на показаната сесия (SES) към snapshot-а (best-effort). Без snapshot
+    (ccusage недостъпен) рендерът показва „—" за всички суми, SES също."""
+    if snap is None or session is None:
+        return
+    try:
+        snap.session_cost = _SESSION_COSTS.get(session.session_id,
+                                               sc.transcripts_mtime(session))
+    except cc.CcusageError as exc:
+        print(f"[run] ccusage session недостъпен: {exc}", file=sys.stderr)
+
+
 def _session():
     """Context tokens на най-скорошно активната Claude Code сесия (best-effort, fail-soft)."""
     try:
@@ -162,6 +177,8 @@ def _session():
 
 class TuringDriver:
     """Serial Turing дисплей: preflight + connect + reconnect + TURMO kill."""
+
+    shows_session_cost = True
 
     def __init__(self):
         import display as d
@@ -199,7 +216,7 @@ class TuringDriver:
                     self._drop()
                     print("[run] turing: serial reopen — чист reconnect", file=sys.stderr)
                     continue  # чист reconnect веднага, в същия тик
-                print(_status_line("turing", usage, session))
+                print(_status_line("turing", usage, session, snap))
                 return
             except Exception as exc:  # serial/render -> reconnect следващия тик
                 msg = str(exc)
@@ -246,6 +263,8 @@ class SmallTvDriver:
     на 15s без да убиеш flash-а.
     """
 
+    shows_session_cost = False  # без суми по дизайн → без `ccusage session` (~2.5 s)
+
     def __init__(self):
         import display_smalltv as backend
         self.backend = backend
@@ -282,7 +301,7 @@ class SmallTvDriver:
                 print("[run] smalltv: screensaver OFF")
             self.backend.render(self.handle, usage, snap, session)
             self.last_push_at = now
-            print(_status_line("smalltv", usage, session))
+            print(_status_line("smalltv", usage, session, snap))
         except self.backend.SmallTvError as exc:
             print(f"[run] smalltv мрежова грешка (reconnect): {exc}", file=sys.stderr)
             self.handle = None
@@ -291,13 +310,19 @@ class SmallTvDriver:
             self.handle = None
 
 
-def _status_line(name, usage, session) -> str:
-    """Общ лог ред за всеки driver — един и същ формат за Turing и SmallTV."""
+def _status_line(name, usage, session, snap) -> str:
+    """Общ лог ред за всеки driver — един и същ формат за Turing и SmallTV.
+
+    `ses` е във формата на лентата на session-cost плъгина (tokens · $), за сверка.
+    """
     if not usage:
         return f"[run] {name}: кадър без usage данни (--)"
     ctx_s = f" ctx {session.tokens // 1000}K" if session else ""
+    cost = snap.session_cost if snap else None
+    ses_s = (f" ses {cc.format_tokens(cost.total_tokens)} · "
+             f"{cc._ge(snap.session_unpriced)}${cost.cost_usd:.2f}" if cost else "")
     return (f"[run] {name}: 5h {usage.five_hour.utilization:.0f}% "
-            f"wk {usage.seven_day.utilization:.0f}%{ctx_s}")
+            f"wk {usage.seven_day.utilization:.0f}%{ctx_s}{ses_s}")
 
 
 def _stale(u) -> bool:
@@ -367,6 +392,8 @@ def _loop(drivers) -> int:
                 last_usage = None
             snap = _snapshot()
             session = _session()
+            if any(drv.shows_session_cost for drv in drivers):
+                _attach_session_cost(snap, session)
             for drv in drivers:  # всеки backend независимо; един падне -> другият върви
                 drv.tick(last_usage, snap, session)
             _idle_until(time.monotonic() + INTERVAL, drivers)

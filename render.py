@@ -476,7 +476,7 @@ _MINI_TEXT_INSET_PX = 5
 
 
 def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct, color,
-                     center: str, label: str, sub: str) -> None:
+                     center: str, label: str, sub: str, sub_fill) -> None:
     """Side-bar gauge за focus mode (small WK/CTX в 5H focus и т.н.)."""
     _aa_ring(d, cx, cy, r, th, pct, RING_TRACK, color)
     fit = 2 * (r - th - _MINI_TEXT_INSET_PX)
@@ -484,17 +484,28 @@ def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct, color,
     d.text((cx, cy), center, font=_font(FONT_BOLD, size), fill=TXT, anchor="mm")
     d.text((cx, cy + r + 5), label, font=_font(FONT_BOLD, 12), fill=TXT, anchor="ma")
     if sub:
-        d.text((cx, cy + r + 18), sub, font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
+        d.text((cx, cy + r + 18), sub, font=_font(FONT_REG, 11), fill=sub_fill, anchor="ma")
 
 
-def _cost(value, unpriced: bool, suffix: str = ""):
+def _cost(value, unpriced: bool, suffix: str = "", cents_below_10: bool = False):
     """(текст, цвят) на сума. Модел без цена: кехлибар като „DATA OLD" в header-а, а
-    „≥" е долна граница — закръгляне нагоре би я надхвърлило, затова floor."""
+    „≥" е долна граница — закръгляне нагоре би я надхвърлило, затова floor (след round:
+    0.29 * 100 е 28.999…)."""
     if value is None:
         return "—", TXT
+    digits = 2 if cents_below_10 and value < 10 else 0
     if unpriced:
-        return f"≥${math.floor(value)}{suffix}", DB_AMBER
-    return f"${value:.0f}{suffix}", TXT
+        scale = 10 ** digits
+        floored = math.floor(round(value * scale, 6)) / scale
+        return f"≥${floored:.{digits}f}{suffix}", DB_AMBER
+    return f"${value:.{digits}f}{suffix}", TXT
+
+
+def _session_cost(snap):
+    """(текст, цвят) на цената на показаната сесия по API цени (SES)."""
+    cost = snap.session_cost if snap else None
+    return _cost(cost.cost_usd if cost else None, bool(snap and snap.session_unpriced),
+                 cents_below_10=True)
 
 
 def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
@@ -638,20 +649,24 @@ def session_label(session, maxlen: int) -> str:
     return (slug if len(slug) <= room else slug[:room - 1] + "…") + more
 
 
-def _draw_minis(d, mode, ring, wins: dict) -> None:
-    """Двата mini gauge-а на focus mode: 5H/WK в % + reset, CTX в K токени."""
+def _draw_minis(d, mode, ring, wins: dict, snap) -> None:
+    """Двата mini gauge-а на focus mode: 5H/WK в % + reset, CTX в K токени + цената на
+    сесията (SES)."""
     for key, label in (("5h", "5H"), ("wk", "WK"), ("ctx", "CTX")):
         if key == mode:
             continue
         cx, cy, r, th = RING_GEOM[mode][key]
+        sub_fill = MUTED
         if key == "ctx":
             pct, col, center = _ctx_ring_look(ring["ctx"])
-            sub = f"/{sc.CTX_LIMIT // 1000}K"
+            sub = _session_cost(snap)[0]
+            if snap and snap.session_unpriced:
+                sub_fill = DB_AMBER
         else:
             pct, win = ring[key], wins[key]
             col, center = _ring_color(pct), f"{pct:.0f}%" if pct is not None else "--"
             sub = uc._fmt_delta(win.remaining()) if win else "—"
-        _draw_mini_gauge(d, cx, cy, r, th, pct, col, center, label, sub)
+        _draw_mini_gauge(d, cx, cy, r, th, pct, col, center, label, sub, sub_fill)
 
 
 def _draw_warn_tick(d, geom) -> None:
@@ -709,6 +724,9 @@ def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val, 24, ctx_col)
     d.text((cx, 305), session_label(session, 22), font=_font(FONT_BOLD, 11), fill=MUTED,
            anchor="ma")
+    ses_s, ses_col = _session_cost(snap)
+    d.text((248, 230), "SES", font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
+    d.text((248, 246), ses_s, font=_font(FONT_BOLD, 16), fill=ses_col, anchor="ma")
 
     # Right side: cost горе, PACE в долния ъгъл
     _draw_cost_panel(d, 300, 54, w - 10, 206, snap)
@@ -760,7 +778,7 @@ def _big_focus_rate(d, w: int, h: int, mode: str, window, win_pct, ring,
     rx0 = 300
     rx1 = w - 10
     # 2 малки gauges горе
-    _draw_minis(d, mode, ring, wins)
+    _draw_minis(d, mode, ring, wins, snap)
     # cost panel долу — отдолу под mini-те
     _draw_cost_panel(d, rx0, 160, rx1, h - 8, snap)
 
@@ -790,6 +808,12 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
                    48 if len(ctx_val) <= 4 else 40, ctx_col)
     d.text((145, 55), "CTX", font=_font(FONT_BOLD, 16), fill=MUTED, anchor="ma")
 
+    ses_s, ses_col = _session_cost(snap)
+    label_f, value_f = _font(FONT_REG, 12), _font(FONT_BOLD, 13)
+    x = 145 - (label_f.getlength("SES ") + value_f.getlength(ses_s)) / 2
+    d.text((x, 280), "SES ", font=label_f, fill=MUTED, anchor="ls")
+    d.text((x + label_f.getlength("SES "), 280), ses_s, font=value_f, fill=ses_col, anchor="ls")
+
     # Slug + cap: под долния ръб на пръстена (y=256)
     d.text((145, 290), f"{session_label(session, 19)}  /{sc.CTX_LIMIT // 1000}K",
            font=_font(FONT_BOLD, 12), fill=MUTED, anchor="ma")
@@ -806,7 +830,7 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
                font=_font(FONT_BOLD, 12), fill=DB_AMBER, anchor="mm")
 
     # Right side: mini 5H + WK + cost
-    _draw_minis(d, "ctx", ring, {"5h": fh, "wk": wk})
+    _draw_minis(d, "ctx", ring, {"5h": fh, "wk": wk}, snap)
     _draw_cost_panel(d, 300, 160, w - 10, h - 8, snap)
 
 
@@ -824,6 +848,7 @@ BIG_DYN_REGIONS = {
         # Slug-ът е до 22 знака по 7px (154px около x=140), опашките на буквите — до y=319.
         # По-тесен регион оставя части от стария slug при смяна на сесията.
         (60, 185, 220, 320),   # CTX ring + slug
+        (210, 228, 286, 268),  # SES вдясно от CTX: до 7 знака по ~10px около x=248
         (302, 52, 470, 312),   # cost panel + PACE (чертичката на времето мърда всеки тик)
     ],
     "5h": [

@@ -79,7 +79,8 @@ class SessionCtx:
 _SESSIONS = "*/*.jsonl"
 # subagent-и и workflow агенти: <slug>/<sid>/subagents/[workflows/wf_*/]agent-*.jsonl
 # (без journal.jsonl на workflow-а: няма timestamp, би будил само по mtime)
-_SUBAGENTS = "*/*/subagents/**/agent-*.jsonl"
+_SUBAGENT_FILES = "subagents/**/agent-*.jsonl"
+_SUBAGENTS = "*/*/" + _SUBAGENT_FILES
 
 
 def _jsonls_with_mtime(*patterns: str) -> List[Tuple[Path, float]]:
@@ -94,6 +95,16 @@ def _jsonls_with_mtime(*patterns: str) -> List[Tuple[Path, float]]:
             except OSError:
                 continue
     return out
+
+
+def transcripts_mtime(ctx: SessionCtx) -> float:
+    """Най-новият mtime на транскрипта на сесията и на нейните subagent-и; 0 ако няма.
+
+    Subagent харчи, без да пише в главния транскрипт — без него цената би стояла.
+    """
+    base = f"{ctx.project_slug}/{ctx.session_id}"
+    files = _jsonls_with_mtime(f"{base}.jsonl", f"{base}/{_SUBAGENT_FILES}")
+    return max((m for _, m in files), default=0.0)
 
 
 def last_activity() -> Optional[datetime]:
