@@ -227,8 +227,8 @@ def render(_handle, usage, snap, session=None) -> None:
     profile = pc.get_profile()
     if MODE == "dash":
         _focus_mode = render_mod.pick_focus_mode(usage, session, _focus_mode)
-        frame = render_mod.render_smalltv_dash(usage, snap, session=session,
-                                               profile=profile, mode=_focus_mode)
+        frame = render_mod.render_dashboard(usage, snap, 240, 240, profile=profile,
+                                            session=session, mode=_focus_mode)
     elif MODE == "rings":
         frame = render_mod.render_smalltv(usage, snap, _bg_img(), profile=profile)
     else:

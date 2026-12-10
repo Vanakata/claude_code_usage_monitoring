@@ -143,6 +143,8 @@ CLAUDE_USAGE_TARGET=smalltv CLAUDE_USAGE_SMALLTV_IP=192.168.100.3 ./.venv/Script
 
 `CLAUDE_USAGE_TARGET`: `turing` (default) кара serial дисплея; `smalltv` — SmallTV по HTTP; **`both`** — двата едновременно от ЕДИН процес (едно `/usage` викане, не удвоява rate-limit-а; всеки backend с независим error handling). И PC-то, и дисплеят трябва да са на една мрежа.
 
+Изгледът е по `CLAUDE_USAGE_SMALLTV_MODE`: **`dash`** (default) е Turing dashboard-ът, свит до 240×240 — същите пръстени, тема (светла/тъмна по слънцето) и focus mode, но без суми и без анимации; `lenti` е terminal изгледът с 3 ленти; `rings` — старият 5H/WK. Превю без дисплей: `tools\preview_smalltv.py [dash|lenti|rings]`.
+
 Autostart task-ът (`tools/start.cmd`) default-ва на **`smalltv`**, но уважава `CLAUDE_USAGE_TARGET` ако е зададен в средата — сложи `turing` или `both` там (или edit-ни `start.cmd`), ако искаш друг дисплей.
 
 ### API (reverse-engineer-нат от web UI-то)
