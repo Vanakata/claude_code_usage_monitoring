@@ -46,9 +46,10 @@ JPEG_QUALITY = 90
 BRIGHTNESS = int(os.environ.get("CLAUDE_USAGE_SMALLTV_BRIGHTNESS", "10"))
 # Screensaver: SmallTV няма истински ScreenOff -> черен кадър + минимална яркост.
 SLEEP_BRIGHTNESS = int(os.environ.get("CLAUDE_USAGE_SMALLTV_SLEEP_BRIGHTNESS", "-10"))
-# Изглед: 'dash' (Turing layout-ът, свит до 240×240 — пръстени + focus mode; default),
-# 'lenti' (terminal segmented ленти) или 'rings' (стария дублиран 5H/WK).
-MODE = os.environ.get("CLAUDE_USAGE_SMALLTV_MODE", "dash").lower()
+# Изглед: 'lenti' (terminal segmented ленти; default), 'dash' (Turing layout-ът, свит
+# до 240×240 — пръстени + focus mode) или 'rings' (стария дублиран 5H/WK). dash става
+# default едва след като бъде видян на истинския дисплей (JPEG-ът там не е проверен).
+MODE = os.environ.get("CLAUDE_USAGE_SMALLTV_MODE", "lenti").lower()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BG_240 = os.path.join(HERE, "assets", "background_240.png")
@@ -212,23 +213,37 @@ def connect(_port: str = "") -> str:
     return BASE
 
 
+def _account_status(usage):
+    """'match' / 'mismatch' / 'unknown' на числата към СЕГА — същото, което
+    run.py пише като `account.status` в usage_cache.json. None без числа.
+    Чете само локални файлове (credentials + ~/.claude.json), без HTTP."""
+    if usage is None:
+        return None
+    try:
+        return uc.current_status(usage, pc.active_account()[0])
+    except (uc.UsageError, OSError, ValueError):
+        return "unknown"  # fail-soft: „не знам" вместо „съвпада"
+
+
 def render(_handle, usage, snap, session=None) -> None:
     """Рендира 240x240 кадър и го push-ва: upload -> show.
 
     Profile (email/org) се чете на всеки tick през pc.get_profile() — реагира
     на `claude login` без рестарт. Mtime-кешът прави това евтино (без HTTP при
     непроменени credentials).
-    Изгледът е по `CLAUDE_USAGE_SMALLTV_MODE`: 'dash' (default) е Turing layout-ът,
-    свит до 240×240 — calm (5H/WK + CTX) или focus (голям пръстен + 2 mini), със
-    същата hysteresis и auto тема. 'lenti' е terminal изгледът от Claude Design
-    handoff-а (3 segmented ленти). 'rings' връща стария дублиран 5H/WK изглед.
+    Изгледът е по `CLAUDE_USAGE_SMALLTV_MODE`: 'lenti' (default) е terminal изгледът
+    от Claude Design handoff-а (3 segmented ленти). 'dash' е Turing layout-ът, свит
+    до 240×240 — calm (5H/WK + CTX) или focus (голям пръстен + 2 mini), със същата
+    hysteresis и auto тема, плюс ред за акаунта (със статуса от _account_status).
+    'rings' връща стария дублиран 5H/WK изглед.
     """
     global _focus_mode
     profile = pc.get_profile()
     if MODE == "dash":
         _focus_mode = render_mod.pick_focus_mode(usage, session, _focus_mode)
         frame = render_mod.render_dashboard(usage, snap, 240, 240, profile=profile,
-                                            session=session, mode=_focus_mode)
+                                            session=session, mode=_focus_mode,
+                                            account=_account_status(usage))
     elif MODE == "rings":
         frame = render_mod.render_smalltv(usage, snap, _bg_img(), profile=profile)
     else:

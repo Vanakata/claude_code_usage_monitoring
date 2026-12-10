@@ -151,16 +151,21 @@ def _background(mode: str, w: int, h: int) -> Image.Image:
     Turing-ът праща кадъра като RGB565 с отрязване (r>>3, g>>2, b>>3), което прави
     плавния тъмен градиент на ивици — затова ordered dither до 565 нивата. Стойностите
     са кратни на стъпката: отрязването на дисплея не ги пипа и preview-то е като екрана.
-    SmallTV-то също е 565 панел (декодира JPEG-а до 565), затова dither-ът важи и за него.
+    Small (SmallTV) е БЕЗ dither: кадърът минава през JPEG (4:2:0), който не пази
+    кратните на 565 стойности и размазва шарката — тя само уголемява файла, т.е. повече
+    flash сектори на всеки push. Плавният градиент компресира по-добре.
     Кешира се (викат го и кадрите на sweep/pulse) — копирай преди рисуване.
     """
     p = _PALETTES[_palette_key(mode)]
     yy, xx = np.mgrid[0:h, 0:w] + 0.5
     top, bottom, glow = (np.array(p[k], dtype=float) for k in ("bg_top", "bg_bottom", "glow"))
     rgb = top + (bottom - top) * (yy / h)[..., None]
-    gx, gy, ax, ay = _GLOW_BIG if w >= 400 else _GLOW_SMALL
+    big = w >= 400
+    gx, gy, ax, ay = _GLOW_BIG if big else _GLOW_SMALL
     dist = np.hypot((xx - gx * w) / (ax * w), (yy - gy * h) / (ay * h))
     rgb += (glow - rgb) * (np.clip(1 - dist, 0, 1) * p["glow_alpha"])[..., None]
+    if not big:
+        return Image.fromarray(np.clip(np.rint(rgb), 0, 255).astype(np.uint8))
     thr = (_BAYER4[yy.astype(int) % 4, xx.astype(int) % 4] + 0.5) / 16
     q = np.floor(rgb / _RGB565_STEP + thr[..., None]) * _RGB565_STEP
     return Image.fromarray(np.minimum(q, 256 - _RGB565_STEP).astype(np.uint8))
@@ -617,6 +622,31 @@ def _pace_forecast(window, window_total_min: float):
     return f"{proj:.0f}%", DB_AMBER if proj >= 90 else TEAL
 
 
+def _eta_line(window, win_pct, window_total_min: float, big: bool):
+    """(текст, цвят) на ETA реда до ALARM_PCT под голям 5H/WK пръстен — общ за big и
+    small, за да не се разминат праговете. `win_pct` е реалният % (не показваният).
+    Big и small се различават само по разредката на текста (small е по-тесен)."""
+    if win_pct is not None and win_pct >= ALARM_PCT:
+        return "ALARM ACTIVE", DB_RED
+    eta = _eta_min_to_pct(window, window_total_min, ALARM_PCT)
+    if eta is None:
+        return ("ETA: —" if big else "ETA —"), MUTED
+    gap = "  " if big else " "
+    # ETA < 30 мин -> червено (ще гръмне скоро), < 2h -> кехлибар
+    return (f"ETA {ALARM_PCT}%{gap}in {_fmt_eta_short(eta)}",
+            DB_RED if eta < 30 else DB_AMBER if eta < 120 else MUTED)
+
+
+def _ctx_hint(status):
+    """(текст, цвят на текста, фон или None) на подсказката под голям CTX пръстен — общ
+    за big и small. None, когато няма какво да се каже (safe / без сесия)."""
+    if status == "critical":
+        return "HANDOFF NOW", (255, 255, 255), DB_RED
+    if status == "warn":
+        return "consider /handoff", DB_AMBER, None
+    return None
+
+
 # --- Layout-ове (big = Turing 480x320) ---
 
 # Геометрия на пръстените: mode -> ключ -> (cx, cy, r, th). Един източник за layout-а
@@ -776,18 +806,8 @@ def _big_focus_rate(d, w: int, h: int, mode: str, window, win_pct, ring,
                font=_font(FONT_REG, 12), fill=MUTED, anchor="ma")
 
     # Info ред 2: ETA до ALARM_PCT (95% по default)
-    eta = _eta_min_to_pct(window, window_total_min, ALARM_PCT)
     y += 18
-    if win_pct is not None and win_pct >= ALARM_PCT:
-        eta_s = "ALARM ACTIVE"
-        eta_col = DB_RED
-    elif eta is None:
-        eta_s = "ETA: —"
-        eta_col = MUTED
-    else:
-        eta_s = f"ETA {ALARM_PCT}%  in {_fmt_eta_short(eta)}"
-        # ETA < 30 мин → червен цвят (ще гръмне скоро)
-        eta_col = DB_RED if eta < 30 else DB_AMBER if eta < 120 else MUTED
+    eta_s, eta_col = _eta_line(window, win_pct, window_total_min, big=True)
     d.text((145, y), eta_s, font=_font(FONT_BOLD, 13), fill=eta_col, anchor="ma")
 
     # Right side: mini gauges + cost panel (cost long-term, gauges short)
@@ -835,15 +855,15 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
            font=_font(FONT_BOLD, 12), fill=MUTED, anchor="ma")
 
     # Action hint — долу, под slug-а
-    if status == "critical":
-        # Bbox-ът му трябва да побере в dyn region (46..244) — иначе 6px ивици остават
-        # при смяна critical→warn без mode-change (fresh-eyes F1).
-        d.rounded_rectangle([52, 304, 238, h - 2], radius=6, fill=DB_RED)
-        d.text((145, 311), "HANDOFF NOW",
-               font=_font(FONT_BOLD, 13), fill=(255, 255, 255), anchor="mm")
-    elif status == "warn":
-        d.text((145, 311), "consider /handoff",
-               font=_font(FONT_BOLD, 12), fill=DB_AMBER, anchor="mm")
+    hint = _ctx_hint(status)
+    if hint:
+        text, col, box = hint
+        if box:
+            # Bbox-ът му трябва да побере в dyn region (46..244) — иначе 6px ивици остават
+            # при смяна critical→warn без mode-change (fresh-eyes F1).
+            d.rounded_rectangle([52, 304, 238, h - 2], radius=6, fill=box)
+        d.text((145, 311), text, font=_font(FONT_BOLD, 13 if box else 12), fill=col,
+               anchor="mm")
 
     # Right side: mini 5H + WK + cost
     _draw_minis(d, "ctx", ring, {"5h": fh, "wk": wk}, snap)
@@ -894,12 +914,20 @@ BIG_DYN_REGIONS = {
 # него — и без анимации (всеки кадър е JPEG във flash-а). PACE картата се свива до
 # чертичка на изтеклото време по 5H/WK пръстена + прогнозата до reset countdown-а.
 SMALL_HDR = 28
-_S_GEO_BIG = (84, 124, 62, 14)
-# mini-тата: етикет + sub под горното свършват на y≈127, долното почва от y=140
+# Най-долният ред (baseline, anchor "ms") е акаунтът — чии са 5H/WK процентите. Буквите
+# са 222..230, опашките до 232; алармената рамка почва от y=233.
+SMALL_ACCOUNT_Y = 230
+# Долният ръб на големия пръстен е y=178: под него reset (186), ETA (203) и HANDOFF
+# кутията (200..218) — всичко над реда на акаунта.
+_S_GEO_BIG = (84, 118, 60, 14)
+# mini-тата: етикет + sub под горното свършват на y≈124, долното почва от y=136 и
+# неговият sub свършва на y≈218
 _S_GEO_MINI_T = (206, 72, 26, 8)
-_S_GEO_MINI_B = (206, 166, 26, 8)
+_S_GEO_MINI_B = (206, 162, 26, 8)
 SMALL_RING_GEOM = {
-    None: {"5h": (60, 78, 36, 10), "wk": (180, 78, 36, 10), "ctx": (120, 192, 40, 11)},
+    # calm: CTX долният ръб y=216 (WARN чертичката стърчи до 219, буквите на акаунта
+    # почват от 222), етикетите CTX и /200K в ъглите на baseline 216
+    None: {"5h": (60, 72, 36, 10), "wk": (180, 72, 36, 10), "ctx": (120, 178, 38, 11)},
     "5h": {"5h": _S_GEO_BIG, "wk": _S_GEO_MINI_T, "ctx": _S_GEO_MINI_B},
     "wk": {"wk": _S_GEO_BIG, "5h": _S_GEO_MINI_T, "ctx": _S_GEO_MINI_B},
     "ctx": {"ctx": _S_GEO_BIG, "5h": _S_GEO_MINI_T, "wk": _S_GEO_MINI_B},
@@ -922,10 +950,57 @@ def _text_parts(d, x: float, y: float, parts) -> None:
         x0 += f.getlength(t)
 
 
-def _small_header(d, w: int, alarm: bool, breaches, models, session, profile, age) -> None:
+def _fit_email(email: str, font, max_px: float, prefix: str = "") -> str:
+    """prefix + email в max_px пиксела. Реже local-part-а („ivan.ta…@a1.bg"), домейнът
+    остава — по него се познава чий е акаунтът (работен/личен), а при разминаване точно
+    това трябва да се вижда. Само ако и „x…@домейн" не се събира, реже и домейна."""
+    s = prefix + email
+    if font.getlength(s) <= max_px:
+        return s
+    local, at, domain = email.rpartition("@")
+    if at and local:
+        tail = "…@" + domain
+        for n in range(len(local) - 1, 0, -1):  # поне 1 знак от local-part-а
+            s = prefix + local[:n] + tail
+            if font.getlength(s) <= max_px:
+                return s
+    s = prefix + email
+    while len(s) > 1 and font.getlength(s + "…") > max_px:
+        s = s[:-1]
+    return s + "…"
+
+
+def _account_line(profile, account):
+    """(prefix, текст, цвят) на реда „чии са 5H/WK".
+
+    `account` е статусът на числата ('match' / 'mismatch' / 'unknown', както
+    `account.status` в usage_cache.json) или None, ако caller-ът не го подава.
+    Без profile (fetch-ът пада, нови credentials) името на акаунта не се знае ->
+    „? account". Разминаване -> червено „!", незнаен статус -> кехлибарено „?".
+    """
+    email = profile.email if profile else ""
+    if not email:
+        return "? ", "account", DB_AMBER
+    if profile.mismatch_email or account == "mismatch":
+        return "! ", email, DB_RED
+    if account == "unknown":
+        return "? ", email, DB_AMBER
+    return "", email, MUTED
+
+
+def _small_account(d, w: int, profile, account) -> None:
+    """Акаунтът — винаги, най-долу и центриран (Turing го има в header-а, lenti — долу
+    вляво). При разминаване само цветът и „!" се сменят; slug-ът в header-а остава."""
+    prefix, text, col = _account_line(profile, account)
+    f = _font(FONT_REG, 11)
+    d.text((w // 2, SMALL_ACCOUNT_Y), _fit_email(text, f, w - 16, prefix), font=f, fill=col,
+           anchor="ms")
+
+
+def _small_header(d, w: int, alarm: bool, breaches, models, session, age) -> None:
     """Header: точка + slug на сесията (+N) ляво, модел дясно — или „DATA 14m OLD" в
-    кехлибар, когато /usage е стар (като Turing). Грешен акаунт -> „! email" вместо slug:
-    5H/WK тогава са на друг човек. Alarm -> червен LIMIT ред."""
+    кехлибар, когато /usage е стар (като Turing). Акаунтът е на отделен ред най-долу
+    (_small_account), така че slug-ът не изчезва при разминаване. Alarm -> червен LIMIT."""
     hh, cy = SMALL_HDR, SMALL_HDR // 2
     if alarm:
         d.rectangle([0, 0, w, hh], fill=DB_RED)
@@ -940,12 +1015,7 @@ def _small_header(d, w: int, alarm: bool, breaches, models, session, profile, ag
     _aa_disk(d, 11.5, cy + 0.5, 4, DB_AMBER if age else ACCENT)
     left_f = _font(FONT_BOLD, 12)
     room = int((w - 8 - right_f.getlength(right) - 10 - 20) // left_f.getlength("x"))
-    if profile and profile.email and profile.mismatch_email:
-        left, col = "! " + profile.email, L_RED
-        left = left if len(left) <= room else left[:room - 1] + "…"
-    else:
-        left, col = session_label(session, room), HEADER_TXT
-    d.text((20, cy), left, font=left_f, fill=col, anchor="lm")
+    d.text((20, cy), session_label(session, room), font=left_f, fill=HEADER_TXT, anchor="lm")
 
 
 def _small_calm(d, fh, wk, ring) -> None:
@@ -967,8 +1037,9 @@ def _small_calm(d, fh, wk, ring) -> None:
     cx, cy, r, th = geo["ctx"]
     pct, col, val = _ctx_ring_look(ring["ctx"])
     _draw_big_ring(d, cx, cy, r, th, pct, col, val, 20 if len(val) <= 4 else 17, col)
-    d.text((10, 230), "CTX", font=_font(FONT_BOLD, 13), fill=MUTED, anchor="ls")
-    d.text((230, 230), f"/{sc.CTX_LIMIT // 1000}K", font=_font(FONT_REG, 11), fill=MUTED,
+    # над реда на акаунта (SMALL_ACCOUNT_Y); пръстенът на тази височина е само x 93..147
+    d.text((10, 216), "CTX", font=_font(FONT_BOLD, 13), fill=MUTED, anchor="ls")
+    d.text((230, 216), f"/{sc.CTX_LIMIT // 1000}K", font=_font(FONT_REG, 11), fill=MUTED,
            anchor="rs")
 
 
@@ -984,14 +1055,14 @@ def _small_focus(d, mode: str, fh, wk, ring, session) -> None:
         _draw_big_ring(d, cx, cy, r, th, pct, col, val, 32 if len(val) <= 4 else 26, col)
         d.text((cx, y1), f"limit {sc.CTX_LIMIT // 1000}K", font=_font(FONT_REG, 11),
                fill=MUTED, anchor="ma")
-        status = sc.status_for(session.tokens) if session else None
-        if status == "critical":
-            d.rounded_rectangle([cx - 60, y2 - 3, cx + 60, y2 + 15], radius=5, fill=DB_RED)
-            d.text((cx, y2 + 6), "HANDOFF NOW", font=_font(FONT_BOLD, 12),
-                   fill=(255, 255, 255), anchor="mm")
-        elif status == "warn":
-            d.text((cx, y2), "consider /handoff", font=_font(FONT_BOLD, 11), fill=DB_AMBER,
-                   anchor="ma")
+        hint = _ctx_hint(sc.status_for(session.tokens) if session else None)
+        if hint:
+            text, col, box = hint
+            if box:
+                d.rounded_rectangle([cx - 60, y2 - 3, cx + 60, y2 + 15], radius=5, fill=box)
+                d.text((cx, y2 + 6), text, font=_font(FONT_BOLD, 12), fill=col, anchor="mm")
+            else:
+                d.text((cx, y2), text, font=_font(FONT_BOLD, 11), fill=col, anchor="ma")
     else:
         win, total, shown = (fh if mode == "5h" else wk), _WIN_TOTAL[mode], ring[mode]
         _draw_big_ring(d, cx, cy, r, th, shown, _ring_color(shown),
@@ -1003,14 +1074,7 @@ def _small_focus(d, mode: str, fh, wk, ring, session) -> None:
         else:
             row1 = "no reset data"
         d.text((cx, y1), row1, font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
-        eta = _eta_min_to_pct(win, total, ALARM_PCT)
-        if win and win.utilization >= ALARM_PCT:
-            eta_s, eta_col = "ALARM ACTIVE", DB_RED
-        elif eta is None:
-            eta_s, eta_col = "ETA —", MUTED
-        else:
-            eta_s = f"ETA {ALARM_PCT}% in {_fmt_eta_short(eta)}"
-            eta_col = DB_RED if eta < 30 else DB_AMBER if eta < 120 else MUTED
+        eta_s, eta_col = _eta_line(win, win.utilization if win else None, total, big=False)
         d.text((cx, y2), eta_s, font=_font(FONT_BOLD, 12), fill=eta_col, anchor="ma")
 
     # mini-тата: другите два пръстена (5H/WK в % + reset, CTX в K токени + лимита)
@@ -1032,7 +1096,7 @@ def _small_focus(d, mode: str, fh, wk, ring, session) -> None:
 
 def render_dashboard(usage, snap, w: int, h: int,
                      profile=None, session=None, mode=None,
-                     ring_override=None, ctx_tip=None) -> Image.Image:
+                     ring_override=None, ctx_tip=None, account=None) -> Image.Image:
     """Dashboard кадър — big (Turing 480x320) и small (SmallTV 240x240), всеки с 4
     layout-а: calm (mode=None) + focus 5h/wk/ctx. Small е big-ът, свит: без суми и PACE
     карта (PACE = чертичка по пръстена + прогноза), без анимации.
@@ -1044,6 +1108,8 @@ def render_dashboard(usage, snap, w: int, h: int,
     пръстена — дъга, цвят и число в центъра — за междинните кадри на анимацията.
     Всичко извън пръстена (ETA, аларма, hint-ове) остава по реалните данни.
     `ctx_tip` (0..1) рисува светещ връх в края на CTX дъгата — фаза на pulse-а. Само big.
+    `account` ('match' / 'mismatch' / 'unknown' / None) — статусът на акаунта на числата
+    (uc.current_status, смята го caller-ът: тук няма I/O). Само small, за реда на акаунта.
     """
     theme = theme_for_now()
     _apply_theme(theme)
@@ -1075,13 +1141,13 @@ def render_dashboard(usage, snap, w: int, h: int,
     else:  # 240x240 (SmallTV)
         if not models and session and session.model:
             models = [session.model]  # ccusage мълчи -> моделът от сесията
-        _small_header(d, w, alarm, breaches, models, session, profile,
-                      usage_age_label(usage))
+        _small_header(d, w, alarm, breaches, models, session, usage_age_label(usage))
         if mode in ("5h", "wk", "ctx"):
             _small_focus(d, mode, fh, wk, ring, session)
         else:
             _small_calm(d, fh, wk, ring)
         _draw_warn_tick(d, SMALL_RING_GEOM[mode]["ctx"])
+        _small_account(d, w, profile, account)
 
     if alarm:  # червена рамка около целия екран
         bw = 6 if big else 5
@@ -1093,7 +1159,7 @@ def render_dashboard(usage, snap, w: int, h: int,
 
 def render_smalltv(usage, snap, bg=None, profile=None) -> Image.Image:
     """Старият SmallTV изглед 'rings': само 5H/WK пръстени + reset, плоски цветове на
-    темата. `bg` се игнорира. Новият default е dash (render_dashboard на 240x240)."""
+    темата. `bg` се игнорира. Default-ът е lenti; dash е render_dashboard на 240x240."""
     theme = theme_for_now()
     _apply_theme(theme)
     w = h = 240

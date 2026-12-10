@@ -50,13 +50,20 @@ class _Rec:
         return getattr(self._d, name)
 
 
-def _texts(usage, snap=None, session=None, mode=None, profile=None, theme="dark"):
+def _texts(usage, snap=None, session=None, mode=None, profile=None, theme="dark",
+           account=None):
     log = []
     with mock.patch.dict(os.environ, {"CLAUDE_USAGE_THEME": theme}), \
             mock.patch.object(ImageDraw, "Draw", lambda img, m=None: _Rec(img, m, log)):
         img = render.render_dashboard(usage, snap, 240, 240, profile=profile,
-                                      session=session, mode=mode)
+                                      session=session, mode=mode, account=account)
     return img, log
+
+
+def _profile(email="dev@example.com", mismatch=""):
+    prof = pc.Profile(email=email, full_name="", org_name="", account_uuid="uuid-token")
+    prof.mismatch_email = mismatch
+    return prof
 
 
 class SmallLayoutTest(unittest.TestCase):
@@ -104,16 +111,137 @@ class SmallHeaderTest(unittest.TestCase):
         _, log = _texts(_usage(10, 10, age_min=2), _snap(), _session(50_000))
         self.assertIn("Sonnet 4.6", [t for t, _ in log])
 
-    def test_wrong_account_replaces_the_slug(self):
-        prof = pc.Profile(email="user@example.com", full_name="", org_name="")
-        prof.mismatch_email = "other@example.com"
-        _, log = _texts(_usage(10, 10), _snap(), _session(50_000), profile=prof)
-        self.assertIn(("! user@example.com", render.L_RED), log)
-
     def test_alarm_header(self):
         _, log = _texts(_usage(97, 10), _snap(), _session(50_000), mode="5h")
         self.assertIn("LIMIT 5H 97%", [t for t, _ in log])
         self.assertIn("ALARM ACTIVE", [t for t, _ in log])
+
+
+class SmallAccountTest(unittest.TestCase):
+    """С1: акаунтът се вижда винаги (calm и focus); разминаване не трие slug-а."""
+    MODES = (None, "5h", "wk", "ctx")
+
+    def _log(self, mode=None, **kw):
+        return _texts(_usage(10, 10), _snap(), _session(50_000), mode, **kw)[1]
+
+    def test_account_is_always_shown(self):
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                log = self._log(mode, profile=_profile(), account="match")
+                self.assertIn(("dev@example.com", render.MUTED), log)
+
+    def test_shown_even_without_a_status_from_the_caller(self):
+        self.assertIn(("dev@example.com", render.MUTED), self._log(profile=_profile()))
+
+    def test_mismatch_is_red_with_bang_and_keeps_the_slug(self):
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                log = self._log(mode, profile=_profile(mismatch="other@example.com"))
+                self.assertIn(("! dev@example.com", render.DB_RED), log)
+                self.assertIn("demo-app", [t for t, _ in log])
+
+    def test_mismatch_status_from_the_cache_is_red_too(self):
+        log = self._log(profile=_profile(), account="mismatch")
+        self.assertIn(("! dev@example.com", render.DB_RED), log)
+
+    def test_unknown_status_is_amber_question(self):
+        log = self._log(profile=_profile(), account="unknown")
+        self.assertIn(("? dev@example.com", render.DB_AMBER), log)
+
+    def test_no_profile_says_unknown_account(self):
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                self.assertIn(("? account", render.DB_AMBER), self._log(mode, profile=None))
+
+    def test_alarm_still_shows_the_account(self):
+        _, log = _texts(_usage(97, 10), _snap(), _session(50_000), "5h",
+                        profile=_profile(mismatch="other@example.com"))
+        self.assertIn(("! dev@example.com", render.DB_RED), log)
+
+    def test_rings_end_above_the_account_line(self):
+        for mode, rings in render.SMALL_RING_GEOM.items():
+            for key, (_cx, cy, r, _th) in rings.items():
+                with self.subTest(mode=mode, ring=key):
+                    # буквите на реда почват 8px над baseline-а
+                    self.assertLess(cy + r, render.SMALL_ACCOUNT_Y - 8)
+
+
+class FitEmailTest(unittest.TestCase):
+    """Н1: при рязане домейнът остава, реже се local-part-ът."""
+
+    def setUp(self):
+        self.f = render._font(render.FONT_REG, 11)  # моно: 7px на знак
+
+    def test_short_email_is_untouched(self):
+        self.assertEqual(render._fit_email("a@b.bg", self.f, 200, "! "), "! a@b.bg")
+
+    def test_long_email_keeps_the_domain(self):
+        email = "firstname.lastname.long@example.bg"  # 34 знака
+        out = render._fit_email(email, self.f, 20 * 7, "! ")
+        self.assertTrue(out.startswith("! first"), out)
+        self.assertTrue(out.endswith("…@example.bg"), out)
+        self.assertLessEqual(self.f.getlength(out), 20 * 7)
+
+    def test_domain_too_long_cuts_the_end(self):
+        out = render._fit_email("x@very-long-subdomain.example.com", self.f, 10 * 7)
+        self.assertTrue(out.endswith("…"), out)
+        self.assertLessEqual(self.f.getlength(out), 10 * 7)
+
+    def test_text_without_at_is_cut_at_the_end(self):
+        out = render._fit_email("account-name-that-is-long", self.f, 8 * 7, "? ")
+        self.assertTrue(out.startswith("? acc") and out.endswith("…"), out)
+
+
+class SmallBackgroundTest(unittest.TestCase):
+    """С2: small фонът е без Bayer dither (JPEG-ът го разваля), big остава с него."""
+
+    def test_small_is_not_quantised_to_565(self):
+        for theme in ("dark", "light"):
+            px = render._background(theme, 240, 240).getdata(0)  # червеният канал
+            self.assertTrue(any(v % 8 for v in px), theme)
+
+    def test_big_stays_dithered_to_565(self):
+        for theme in ("dark", "light"):
+            img = render._background(theme, 480, 320)
+            self.assertFalse(any(v % 8 for v in img.getdata(0)), theme)
+            self.assertFalse(any(v % 4 for v in img.getdata(1)), theme)
+
+
+class SharedLinesTest(unittest.TestCase):
+    """Н2: ETA и CTX hint-ът са общи за big и small — праговете не могат да се разминат."""
+
+    def setUp(self):
+        render._apply_theme("dark")
+
+    def _eta(self, pct, rem_h, big):
+        win = uc.UsageWindow(pct, NOW + timedelta(hours=rem_h))
+        return render._eta_line(win, pct, render.WIN_5H_MIN, big)
+
+    def test_alarm_active_at_the_threshold(self):
+        for big in (True, False):
+            self.assertEqual(self._eta(render.ALARM_PCT, 2, big), ("ALARM ACTIVE", render.DB_RED))
+
+    def test_same_colour_big_and_small(self):
+        # 90% за 4h -> 95% след ~13 мин (червено); 60% за 1h -> ~35 мин (кехлибар);
+        # 20% за 1h -> ~3h45 (muted)
+        for pct, rem_h, col in ((90, 1, render.DB_RED), (60, 4, render.DB_AMBER),
+                                (20, 4, render.MUTED)):
+            with self.subTest(pct=pct):
+                self.assertEqual(self._eta(pct, rem_h, True)[1], col)
+                self.assertEqual(self._eta(pct, rem_h, False)[1], col)
+
+    def test_only_spacing_differs(self):
+        big, small = self._eta(60, 4, True)[0], self._eta(60, 4, False)[0]
+        self.assertEqual(big.replace("  ", " "), small)
+        self.assertEqual(render._eta_line(None, None, render.WIN_5H_MIN, True)[0], "ETA: —")
+        self.assertEqual(render._eta_line(None, None, render.WIN_5H_MIN, False)[0], "ETA —")
+
+    def test_ctx_hint(self):
+        self.assertEqual(render._ctx_hint("critical"),
+                         ("HANDOFF NOW", (255, 255, 255), render.DB_RED))
+        self.assertEqual(render._ctx_hint("warn"), ("consider /handoff", render.DB_AMBER, None))
+        self.assertIsNone(render._ctx_hint("safe"))
+        self.assertIsNone(render._ctx_hint(None))
 
 
 class SmallFocusCtxHintTest(unittest.TestCase):
@@ -176,12 +304,59 @@ class SmallTvFocusHysteresisTest(unittest.TestCase):
                 mock.patch.object(tv, "_upload_jpeg", lambda data: None), \
                 mock.patch.object(tv, "_get", lambda path: ""), \
                 mock.patch.object(tv.pc, "get_profile", lambda: None), \
+                mock.patch.object(tv, "_account_status", lambda usage: "unknown"), \
                 mock.patch.object(tv.render_mod, "render_dashboard",
-                                  side_effect=lambda *a, **k: frames.append(k["mode"])
+                                  side_effect=lambda *a, **k: frames.append(
+                                      (k["mode"], k["account"]))
                                   or render.Image.new("RGB", (240, 240))):
             for p5 in (88, 82, 79):  # enter 85, exit 80
                 tv.render(None, _usage(p5, 10), None, None)
-        self.assertEqual(frames, ["5h", "5h", None])
+        self.assertEqual(frames, [("5h", "unknown"), ("5h", "unknown"), (None, "unknown")])
+
+
+class SmallTvAccountStatusTest(unittest.TestCase):
+    """display_smalltv подава на dash статуса на числата като в usage_cache.json."""
+
+    def setUp(self):
+        import display_smalltv as tv
+        self.tv = tv
+
+    def test_no_numbers_no_status(self):
+        self.assertIsNone(self.tv._account_status(None))
+
+    def test_uses_current_status_against_the_active_account(self):
+        calls = []
+        with mock.patch.object(self.tv.pc, "active_account",
+                               lambda: ("uuid-active", "dev@example.com")), \
+                mock.patch.object(self.tv.uc, "current_status",
+                                  lambda u, active: calls.append(active) or "mismatch"):
+            self.assertEqual(self.tv._account_status(_usage(10, 10)), "mismatch")
+        self.assertEqual(calls, ["uuid-active"])
+
+    def test_error_is_unknown_not_match(self):
+        def boom(*_a):
+            raise OSError("нечетим файл")
+        with mock.patch.object(self.tv.pc, "active_account", boom):
+            self.assertEqual(self.tv._account_status(_usage(10, 10)), "unknown")
+
+
+class SmallTvDefaultModeTest(unittest.TestCase):
+    """С2: default-ът остава lenti, докато dash не бъде видян на живо."""
+
+    def test_default_is_lenti(self):
+        import importlib
+
+        import display_smalltv as tv
+        try:
+            with mock.patch.dict(os.environ):
+                os.environ.pop("CLAUDE_USAGE_SMALLTV_MODE", None)
+                importlib.reload(tv)
+                self.assertEqual(tv.MODE, "lenti")
+                os.environ["CLAUDE_USAGE_SMALLTV_MODE"] = "dash"
+                importlib.reload(tv)
+                self.assertEqual(tv.MODE, "dash")
+        finally:
+            importlib.reload(tv)  # обратно към env-а на процеса
 
 
 if __name__ == "__main__":
