@@ -695,6 +695,129 @@ def render_smalltv(usage, snap, bg=None, profile=None) -> Image.Image:
     return render_dashboard(usage, snap, 240, 240, profile=profile)
 
 
+# --- SmallTV "DASH" — Turing layout-ът, свит до 240×240 ---
+# Същите пръстени, палитра, тема (auto light/dark) и focus mode като Turing.
+# Без cost панел (няма място) и без анимации (всеки кадър е JPEG във flash-а).
+_S_HDR = 28
+_S_GEOM = {
+    None: {"5h": (60, 76, 36, 10), "wk": (180, 76, 36, 10), "ctx": (120, 189, 44, 12)},
+    "focus_big": (84, 128, 64, 14),
+    "focus_mini": ((198, 76, 26, 7), (198, 164, 26, 7)),
+}
+
+
+def _small_header(d, w: int, hdr_fill, alarm: bool, breaches, models, session,
+                  profile) -> None:
+    """Header: slug на проекта (или ! email при грешен акаунт) + модел. Alarm -> LIMIT."""
+    hh = _S_HDR
+    d.rectangle([0, 0, w, hh], fill=hdr_fill)
+    if alarm:
+        _warn_tri(d, 13, hh // 2, 7)
+        d.text((26, hh // 2), "LIMIT " + " ".join(breaches), font=_font(FONT_BOLD, 12),
+               fill=(255, 255, 255), anchor="lm")
+        return
+    if profile and profile.email and profile.mismatch_email:
+        # грешният акаунт е по-важен от slug-а — 5H/WK са на друг човек
+        d.text((8, hh // 2), ("! " + profile.email)[:22], font=_font(FONT_BOLD, 11),
+               fill=L_RED, anchor="lm")
+    else:
+        slug = sc.display_slug(session.project_slug) if session else "CLAUDE USAGE"
+        d.text((8, hh // 2), slug[:19], font=_font(FONT_BOLD, 13), fill=HEADER_TXT, anchor="lm")
+    d.text((w - 7, hh // 2), model_label(models), font=_font(FONT_BOLD, 12),
+           fill=DB_AMBER, anchor="rm")
+
+
+def _small_calm(d, fh, wk, ring) -> None:
+    """Calm: 5H + WK горе (с reset countdown), CTX по-голям долу — като Turing calm."""
+    geo = _S_GEOM[None]
+    for key, label, win in (("5h", "5H", fh), ("wk", "WK", wk)):
+        cx, cy, r, th = geo[key]
+        draw_ring(d, cx, cy, r, th, ring[key], pct_size=18)
+        d.text((cx, cy + r + 6), label, font=_font(FONT_BOLD, 13), fill=TXT, anchor="ma")
+        d.text((cx, cy + r + 22), uc._fmt_delta(win.remaining()) if win else "—",
+               font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
+    cx, cy, r, th = geo["ctx"]
+    ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"])
+    _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val, 22, ctx_col)
+    d.text((14, 226), "CTX", font=_font(FONT_BOLD, 13), fill=MUTED, anchor="lm")
+    d.text((226, 226), f"/{sc.CTX_LIMIT // 1000}K", font=_font(FONT_REG, 11),
+           fill=MUTED, anchor="rm")
+
+
+def _small_focus(d, mode: str, fh, wk, ring) -> None:
+    """Focus: голям пръстен ляво (5H/WK/CTX) + info отдолу + 2 mini gauge-а вдясно."""
+    cx, cy, r, th = _S_GEOM["focus_big"]
+    label = {"5h": "5H", "wk": "WK", "ctx": "CTX"}[mode]
+    d.text((cx, _S_HDR + 8), label, font=_font(FONT_BOLD, 13), fill=MUTED, anchor="ma")
+
+    if mode == "ctx":
+        ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"])
+        _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val, 32, ctx_col)
+        d.text((cx, 204), f"limit {sc.CTX_LIMIT // 1000}K", font=_font(FONT_REG, 11),
+               fill=MUTED, anchor="ma")
+        tok = ring["ctx"] or 0
+        st = sc.status_for(tok)
+        hint = {"critical": "RESTART", "warn": "wrap up soon"}.get(st, "ok")
+        d.text((cx, 220), hint, font=_font(FONT_BOLD, 12),
+               fill=_ctx_status_color(st), anchor="ma")
+    else:
+        win, total = (fh, 300.0) if mode == "5h" else (wk, 7 * 24 * 60.0)
+        shown = ring[mode]
+        _draw_big_ring(d, cx, cy, r, th, shown, _ring_color(shown),
+                       f"{shown:.0f}%" if shown is not None else "—", 32)
+        if win and win.resets_at:
+            d.text((cx, 204), f"reset in {uc._fmt_delta(win.remaining())}",
+                   font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
+        win_pct = win.utilization if win else None
+        eta = _eta_min_to_pct(win, total, ALARM_PCT)
+        if win_pct is not None and win_pct >= ALARM_PCT:
+            eta_s, eta_col = "ALARM ACTIVE", DB_RED
+        elif eta is None:
+            eta_s, eta_col = "ETA —", MUTED
+        else:
+            eta_s = f"{ALARM_PCT}% in {_fmt_eta_short(eta)}"
+            eta_col = DB_RED if eta < 30 else DB_AMBER if eta < 120 else MUTED
+        d.text((cx, 220), eta_s, font=_font(FONT_BOLD, 12), fill=eta_col, anchor="ma")
+
+    # mini gauge-ите: другите два пръстена (ред 5H → WK → CTX)
+    tok = ring["ctx"]
+    minis = {
+        "5h": (ring["5h"], "5H", uc._fmt_delta(fh.remaining()) if fh else "—"),
+        "wk": (ring["wk"], "WK", uc._fmt_delta(wk.remaining()) if wk else "—"),
+        "ctx": (_ctx_mini_pct(tok), "CTX", f"{tok // 1000}K" if tok is not None else "—"),
+    }
+    for (mx, my, mr, mth), key in zip(_S_GEOM["focus_mini"], [k for k in minis if k != mode]):
+        pct, lab, sub = minis[key]
+        _draw_mini_gauge(d, mx, my, mr, mth, pct, lab, sub)
+
+
+def render_smalltv_dash(usage, snap, session=None, profile=None, mode=None) -> Image.Image:
+    """SmallTV 240×240 в стила на Turing: пръстени, auto тема, focus mode (mode от
+    pick_focus_mode — hysteresis state-ът се държи в display_smalltv)."""
+    _apply_theme(theme_for_now())
+    w = h = 240
+    img = Image.new("RGB", (w, h), DB_BG)
+    d = ImageDraw.Draw(img)
+    fh = usage.five_hour if usage else None
+    wk = usage.seven_day if usage else None
+    models = snap.block.models if snap and snap.block else []
+    if not models and session and getattr(session, "model", None):
+        models = [session.model]  # ccusage мълчи -> моделът от сесията
+    breaches = alarm_breaches(usage)
+    alarm = bool(breaches)
+
+    _small_header(d, w, DB_RED if alarm else NAVY, alarm, breaches, models, session, profile)
+    ring = ring_values(usage, session)
+    if mode in ("5h", "wk", "ctx"):
+        _small_focus(d, mode, fh, wk, ring)
+    else:
+        _small_calm(d, fh, wk, ring)
+
+    if alarm:
+        d.rounded_rectangle([2, 2, w - 3, h - 3], radius=8, outline=DB_RED, width=5)
+    return img
+
+
 # --- SmallTV "ЛЕНТИ" палитра (ФИКСИРАНА terminal dark — независима от темата) ---
 # Виж Claude Usage Physical Dashboard/handoff/smalltv-lenti-spec.md
 L_BG = (11, 14, 20)

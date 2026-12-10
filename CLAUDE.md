@@ -37,6 +37,7 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 | `CLAUDE_USAGE_COM_PORT` | `AUTO` | override; AUTO търси VID/PID `1A86:5722` |
 | `CLAUDE_USAGE_BRIGHTNESS` | `15` | 0–255 (Turing) |
 | `CLAUDE_USAGE_SMALLTV_IP` | _(auto)_ | Празно → auto-discovery по мрежата (`/set`=='FAIL' probe, кеш в `work/smalltv_ip.txt`). Задай ръчно само за да прескочиш scan-а. |
+| `CLAUDE_USAGE_SMALLTV_MODE` | `dash` | `dash` (Turing стил) / `lenti` / `rings` |
 | `CLAUDE_USAGE_SMALLTV_BRIGHTNESS` | `10` | −10..100 (SmallTV `/set?brt=`) |
 | `CLAUDE_USAGE_IDLE_MIN` | `30` | screensaver (и двата дисплея): off след N мин без активност в Claude Code сесия (CLI или Desktop) |
 | `CLAUDE_USAGE_SMALLTV_SLEEP_BRIGHTNESS` | `-10` | яркост на SmallTV в screensaver (черен кадър + тази яркост) |
@@ -61,7 +62,7 @@ profile_client  ─┘                                ▲
 Ключови инварианти:
 
 - **`run.py` диспечер.** Построява списък от driver-и (`TuringDriver` / `SmallTvDriver`) според `CLAUDE_USAGE_TARGET`. Дърпа `fetch_usage()` + `fetch_snapshot()` **веднъж** и подава на всеки. `both` НЕ удвоява rate-limit-а към `/api/oauth/usage`. Всеки driver е изолиран — единият падне (мрежа/serial), другият продължава. `/usage` endpoint-ът 429-ва често (дели bucket с Claude Code UI-то): последният добър fetch се persist-ва в `work/usage_cache.json` (зарежда се при старт → без `--` след рестарт; прозорци с отминал `resets_at` се нулират, кеш >12h се хвърля), а на 429 fetch-ът backoff-ва 1→2→4→5 тика (cap ~5 мин) докато рендерът върви с кеша.
-- **`render.py` е чист рендер** — без I/O. Един `render_dashboard(usage, snap, w, h)` обслужва и 480×320 (Turing), и 240×240 (SmallTV); branchва се вътре по `big = w >= 400`. Промени в layout/цветове/threshold-и → тук. SmallTV получава САМО пръстени (без cost/tokens) по дизайн.
+- **`render.py` е чист рендер** — без I/O. Един `render_dashboard(usage, snap, w, h)` обслужва и 480×320 (Turing), и 240×240 (SmallTV); branchва се вътре по `big = w >= 400`. Промени в layout/цветове/threshold-и → тук. SmallTV изгледът е по `CLAUDE_USAGE_SMALLTV_MODE`: `dash` (default, `render_smalltv_dash` — Turing layout-ът свит до 240×240: calm 5H/WK/CTX пръстени + focus mode със същата hysteresis, без cost панел и без анимации), `lenti` (terminal ленти), `rings` (стар 5H/WK).
 - **`display.py` patch-ва драйвер либ-а на runtime:**
   1. `LcdCommRevA.openSerial` — оригиналът прави `os._exit(0)` при липсващ/зает порт (нехванаем kill с код 0 → Task Scheduler не рестартира). Patch-нат → `raise SerialException` → `run.py` reconnect.
   2. `WriteLine` (`_resilient_write_line`) — при serial срив насред bitmap вдига `_needs_reinit`; `run.py` го вижда и прави чист HELLO-resync + Clear + orientation на следващия тик, иначе кадърът е разместен в portrait.
