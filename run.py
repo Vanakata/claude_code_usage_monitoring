@@ -58,6 +58,7 @@ import serial  # noqa: E402
 from serial.tools.list_ports import comports  # noqa: E402
 
 import ccusage_client as cc  # noqa: E402
+import profile_client as pc  # noqa: E402
 import session_client as sc  # noqa: E402
 import usage_client as uc  # noqa: E402
 
@@ -371,7 +372,9 @@ def _loop(drivers) -> int:
             if now_m >= next_fetch:
                 try:
                     last_usage = uc.fetch_usage()
-                    uc.save_cache(last_usage)
+                    # account (uuid от token-а на числата + статус) влиза в кеша при
+                    # всеки fetch — външните консуматори не гадаят по стар [profile] ред
+                    uc.save_cache(last_usage, active_uuid=pc.active_account()[0])
                     penalty = 0
                     next_fetch = now_m + API_INTERVAL
                 except uc.UsageError as exc:

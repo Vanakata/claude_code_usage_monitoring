@@ -16,14 +16,12 @@ import json
 import os
 import sys
 import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 
-from usage_client import (CREDENTIALS_PATH, OAUTH_BETA, USER_AGENT, UsageError,
+from usage_client import (CREDENTIALS_PATH, PROFILE_URL, UsageError, _get_json,
                            _read_token, refresh_or_adopt)
 
-PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 # Акаунтът, който Claude Code ПОКАЗВА като активен (oauthAccount). Не е източник
 # на auth — token-ът в credentials може да е от друг акаунт (видяно: oauthAccount
 # = личен gmail, token = A1 team) и тогава екранът тихо показва чужди проценти.
@@ -45,17 +43,7 @@ class Profile:
 
 
 def _get_profile(token: str) -> dict:
-    req = urllib.request.Request(
-        PROFILE_URL,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-            "anthropic-beta": OAUTH_BETA,
-            "User-Agent": USER_AGENT,
-        },
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.load(resp)
+    return _get_json(PROFILE_URL, token)
 
 
 def fetch_profile() -> Profile:
@@ -121,18 +109,26 @@ _warned: str = ""       # последното логнато mismatch съст�
 
 
 def _check_mismatch(p: Profile) -> None:
-    """Сверява token акаунта с oauthAccount; логва само при смяна на състоянието."""
+    """Сверява token акаунта с oauthAccount; логва при смяна на състоянието.
+
+    Състоянието включва И акаунта на token-а: преди смяна на login, при която и
+    преди, и след „съвпада“, не пишеше нов ред и последният [profile] ред в лога
+    оставаше на предишния акаунт. Първата проверка след старт също се логва —
+    иначе ВНИМАНИЕ отпреди рестарта остава последна дума.
+    Авторитетната идентичност на числата е `account` в usage_cache.json; този ред
+    остава за обратна съвместимост.
+    """
     global _warned
     uuid, email = active_account()
     bad = bool(uuid and p.account_uuid and uuid != p.account_uuid)
     p.mismatch_email = email if bad else ""
-    state = f"{p.account_uuid}|{uuid}" if bad else ""
+    state = f"{'bad' if bad else 'ok'}|{p.account_uuid}|{uuid if bad else ''}"
     if state != _warned:
         if bad:
             print(f"[profile] ВНИМАНИЕ: token-ът е на {p.email}, а Claude Code показва "
                   f"{email} като активен — екранът е за {p.email}. Оправя се с /login.",
                   file=sys.stderr)
-        elif _warned:
+        else:
             print(f"[profile] акаунтите пак съвпадат ({p.email})", file=sys.stderr)
         _warned = state
 
@@ -160,7 +156,11 @@ def get_profile() -> Optional[Profile]:
             _cache = fetch_profile()
             _cache_mtime = mt
         except ProfileError:
-            pass  # запазваме стария кеш; следващият tick ще опита пак
+            # следващият tick ще опита пак. Ако credentials са СМЕНЕНИ, старият
+            # profile може да е на друг акаунт — „неизвестен“ (None) е по-честно от
+            # стар profile с mismatch_email="" (= „съвпада“) върху чужди числа
+            if mt != _cache_mtime:
+                _cache = None
     if _cache is not None:
         # ~/.claude.json се пише постоянно (history, кешове) -> само локално четене,
         # без HTTP; profile-ът се пре-дърпва единствено при смяна на credentials

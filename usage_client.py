@@ -16,6 +16,7 @@ Response shape (релевантното):
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -28,6 +29,8 @@ from typing import Optional
 
 CREDENTIALS_PATH = os.path.expanduser("~/.claude/.credentials.json")
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+# Чий е token-ът (account.uuid). Ползва се и от profile_client за email/org.
+PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 # Persist на последния добър fetch — endpoint-ът 429-ва често (bucket-ът се дели
 # с Claude Code UI-то) и без диск кеш всеки рестарт на loop-а виси на '--'.
 CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -72,6 +75,10 @@ class Usage:
     five_hour: UsageWindow
     seven_day: UsageWindow
     generated_at: datetime
+    # Акаунтът на token-а, с който са дърпани ТЕЗИ числа ("" = неизвестен: lookup-ът
+    # е паднал). checked_at = кога идентичността е вързана към fetch-а; None ако "".
+    account_uuid: str = ""
+    account_checked_at: Optional[datetime] = None
 
 
 def _read_creds() -> dict:
@@ -174,9 +181,9 @@ def _parse_window(obj: Optional[dict]) -> UsageWindow:
     return UsageWindow(utilization=float(util) if util is not None else 0.0, resets_at=dt)
 
 
-def _get_usage(token: str) -> dict:
+def _get_json(url: str, token: str) -> dict:
     req = urllib.request.Request(
-        USAGE_URL,
+        url,
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
@@ -188,9 +195,48 @@ def _get_usage(token: str) -> dict:
         return json.load(resp)
 
 
+def _get_usage(token: str) -> dict:
+    return _get_json(USAGE_URL, token)
+
+
+# (sha256 на token-а, account uuid) от последния УСПЕШЕН lookup. Token-ът не сменя
+# акаунта си -> същият token = същият акаунт, без нова заявка. Профилът се пита
+# само когато token-ът е друг (refresh/login), не на всеки цикъл. Само в паметта.
+_account_memo: Optional[tuple[str, str]] = None
+
+
+def _account_of(token: str) -> str:
+    """account uuid на ТОЗИ token; "" при грешка (fail-soft — числата са валидни).
+
+    Никога не връща UUID от предишен token: при неуспех е „неизвестен“, а
+    следващият цикъл опитва пак (мемото пази само успехи).
+    """
+    global _account_memo
+    key = hashlib.sha256(token.encode()).hexdigest()
+    if _account_memo and _account_memo[0] == key:
+        return _account_memo[1]
+    try:
+        uuid = ((_get_json(PROFILE_URL, token).get("account") or {}).get("uuid") or "")
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        return ""  # HTTPError е URLError; ValueError = счупен JSON
+    if uuid:
+        _account_memo = (key, uuid)
+    return uuid
+
+
+def account_status(token_uuid: str, active_uuid: str) -> str:
+    """'match' / 'mismatch' / 'unknown' — акаунтът на числата срещу активния в Claude Code.
+
+    Липса на която и да е страна е 'unknown', никога 'match'.
+    """
+    if not token_uuid or not active_uuid:
+        return "unknown"
+    return "match" if token_uuid == active_uuid else "mismatch"
+
+
 def fetch_usage() -> Usage:
     """Дърпа реалните rate-limit данни (без кеш). На 401 → refresh → retry."""
-    stale = _read_token()
+    stale = token = _read_token()
     try:
         data = _get_usage(stale)
     except urllib.error.HTTPError as exc:
@@ -220,20 +266,34 @@ def fetch_usage() -> Usage:
         # unhandled exception събаря run.py loop-а (реален crash днес след ~5 min).
         raise UsageError(f"мрежова грешка: {type(exc).__name__}: {exc}") from exc
 
+    # идентичността от СЪЩИЯ token, с който дойдоха числата — не от profile кеша,
+    # който се пре-дърпва по друг такт и може да е от предишен login
+    now = datetime.now(timezone.utc)
+    account = _account_of(token)
     return Usage(
         five_hour=_parse_window(data.get("five_hour")),
         seven_day=_parse_window(data.get("seven_day")),
-        generated_at=datetime.now(timezone.utc),
+        generated_at=now,
+        account_uuid=account,
+        account_checked_at=now if account else None,
     )
 
 
-def save_cache(u: Usage) -> None:
-    """Персистира fetch-а на диска (атомарно). Fail-soft — кешът е bonus."""
+def save_cache(u: Usage, active_uuid: str = "") -> None:
+    """Персистира fetch-а на диска (атомарно). Fail-soft — кешът е bonus.
+
+    `account` е за външните консуматори: uuid на token-а на числата + статус срещу
+    `active_uuid` (oauthAccount от ~/.claude.json) към момента на fetch-а.
+    """
     def _win(w: UsageWindow) -> dict:
         return {"utilization": w.utilization,
                 "resets_at": w.resets_at.isoformat() if w.resets_at else None}
+    checked = u.account_checked_at if u.account_uuid else None
     data = {"five_hour": _win(u.five_hour), "seven_day": _win(u.seven_day),
-            "generated_at": u.generated_at.isoformat()}
+            "generated_at": u.generated_at.isoformat(),
+            "account": {"uuid": u.account_uuid or None,
+                        "checked_at": checked.isoformat() if checked else None,
+                        "status": account_status(u.account_uuid, active_uuid)}}
     try:
         os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
         tmp = CACHE_PATH + ".tmp"
@@ -266,9 +326,19 @@ def load_cache() -> Optional[Usage]:
             return UsageWindow(utilization=0.0, resets_at=None)
         return w
 
+    acc = data.get("account")
+    if not isinstance(acc, dict):
+        acc = {}  # стар кеш без account -> неизвестен
+    try:
+        checked = (datetime.fromisoformat(acc["checked_at"])
+                   if acc.get("uuid") and acc.get("checked_at") else None)
+    except (TypeError, ValueError):
+        checked = None
     return Usage(five_hour=_win(data.get("five_hour")),
                  seven_day=_win(data.get("seven_day")),
-                 generated_at=gen)
+                 generated_at=gen,
+                 account_uuid=(acc.get("uuid") or "") if checked else "",
+                 account_checked_at=checked)
 
 
 def _fmt_delta(td) -> str:
