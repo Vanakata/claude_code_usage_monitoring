@@ -16,7 +16,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import FrozenSet, List, Optional
 
 # 5-часовият прозорец на Claude billing блоковете.
 BLOCK_WINDOW = timedelta(hours=5)
@@ -140,6 +140,7 @@ class ActiveBlock:
     projected_tokens: Optional[int]
     burn_cost_per_hour: Optional[float]
     models: List[str] = field(default_factory=list)
+    unpriced: bool = False      # cost, burn и прогнозата са долна граница (виж _unpriced_in)
 
 
 @dataclass
@@ -148,6 +149,8 @@ class DailySnapshot:
     today_tokens: int
     week_cost: float            # сума последни 7 дни (вкл. днес)
     week_tokens: int
+    today_unpriced: bool = False
+    week_unpriced: bool = False
 
 
 @dataclass
@@ -156,6 +159,7 @@ class Snapshot:
     block: Optional[ActiveBlock]
     daily: DailySnapshot
     generated_at: datetime
+    unpriced_models: FrozenSet[str] = frozenset()
 
 
 # --------------------------------------------------------------------------- #
@@ -166,7 +170,26 @@ def _parse_iso(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
 
-def _parse_active_block(blocks_json: dict, now: datetime) -> Optional[ActiveBlock]:
+_BREAKDOWN_TOKENS = ("inputTokens", "outputTokens", "cacheCreationTokens", "cacheReadTokens")
+
+
+def _unpriced_in(days: List[dict]) -> FrozenSet[str]:
+    """Моделите с токени, но с цена 0 в daily `modelBreakdowns`.
+
+    Такъв модел ccusage не познава (нов модел, стара ценова таблица) и го брои за $0,
+    т.е. сумите излизат тихо по-ниски. `blocks --json` няма цена по модел (и с
+    `--breakdown`), затова блокът се засича по daily: цената зависи само от името.
+    """
+    return frozenset(
+        m.get("modelName", "?")
+        for d in days for m in d.get("modelBreakdowns") or []
+        if sum(int(m.get(k) or 0) for k in _BREAKDOWN_TOKENS) > 0
+        and float(m.get("cost") or 0) <= 0
+    )
+
+
+def _parse_active_block(blocks_json: dict, now: datetime,
+                        unpriced_models: FrozenSet[str]) -> Optional[ActiveBlock]:
     blocks = blocks_json.get("blocks", [])
     active = next(
         (b for b in blocks if b.get("isActive") and not b.get("isGap")), None
@@ -182,6 +205,7 @@ def _parse_active_block(blocks_json: dict, now: datetime) -> Optional[ActiveBloc
 
     projection = active.get("projection") or {}
     burn = active.get("burnRate") or {}
+    models = list(active.get("models", []))
 
     return ActiveBlock(
         cost_usd=float(active.get("costUSD", 0.0)),
@@ -191,11 +215,18 @@ def _parse_active_block(blocks_json: dict, now: datetime) -> Optional[ActiveBloc
         projected_cost=projection.get("totalCost"),
         projected_tokens=projection.get("totalTokens"),
         burn_cost_per_hour=burn.get("costPerHour"),
-        models=list(active.get("models", [])),
+        models=models,
+        unpriced=not unpriced_models.isdisjoint(models),
     )
 
 
-def _parse_daily(daily_json: dict, now: datetime) -> DailySnapshot:
+def _week_days(daily_json: dict, now: datetime) -> List[dict]:
+    week_start = (now.astimezone().date() - timedelta(days=6)).strftime("%Y-%m-%d")
+    return [d for d in daily_json.get("daily", []) if d.get("period", "") >= week_start]
+
+
+def _parse_daily(daily_json: dict, now: datetime,
+                 week_unpriced: FrozenSet[str]) -> DailySnapshot:
     days = daily_json.get("daily", [])
     today_str = now.astimezone().strftime("%Y-%m-%d")
 
@@ -203,9 +234,7 @@ def _parse_daily(daily_json: dict, now: datetime) -> DailySnapshot:
     today_cost = float(today.get("totalCost", 0.0)) if today else 0.0
     today_tokens = int(today.get("totalTokens", 0)) if today else 0
 
-    # Седмица = последните 7 календарни дни (период >= днес - 6).
-    week_start = (now.astimezone().date() - timedelta(days=6)).strftime("%Y-%m-%d")
-    week = [d for d in days if d.get("period", "") >= week_start]
+    week = _week_days(daily_json, now)
     week_cost = sum(float(d.get("totalCost", 0.0)) for d in week)
     week_tokens = sum(int(d.get("totalTokens", 0)) for d in week)
 
@@ -214,6 +243,8 @@ def _parse_daily(daily_json: dict, now: datetime) -> DailySnapshot:
         today_tokens=today_tokens,
         week_cost=week_cost,
         week_tokens=week_tokens,
+        today_unpriced=bool(today and _unpriced_in([today])),
+        week_unpriced=bool(week_unpriced),
     )
 
 
@@ -226,8 +257,11 @@ def fetch_snapshot() -> Snapshot:
     # Без това поле с null/грешен тип излита покрай run._snapshot (хваща само
     # CcusageError) и убива loop-а за двата дисплея.
     try:
-        block = _parse_active_block(blocks_json, now)
-        daily = _parse_daily(daily_json, now)
+        # Само седмицата: активният блок е в нея, а стар ден с повреден ред иначе
+        # би гасил всички суми завинаги (daily връща цялата история).
+        unpriced = _unpriced_in(_week_days(daily_json, now))
+        block = _parse_active_block(blocks_json, now, unpriced)
+        daily = _parse_daily(daily_json, now, unpriced)
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise CcusageError(f"неочакван JSON от ccusage: {exc!r}") from exc
     return Snapshot(
@@ -235,6 +269,7 @@ def fetch_snapshot() -> Snapshot:
         block=block,
         daily=daily,
         generated_at=now,
+        unpriced_models=unpriced,
     )
 
 
@@ -253,6 +288,10 @@ def format_tokens(n: int) -> str:
 # --------------------------------------------------------------------------- #
 # верификация без дисплей
 # --------------------------------------------------------------------------- #
+def _ge(unpriced: bool) -> str:
+    return "≥" if unpriced else ""
+
+
 def _print_snapshot() -> int:
     try:
         snap = fetch_snapshot()
@@ -262,26 +301,29 @@ def _print_snapshot() -> int:
 
     print("=== Claude usage snapshot ===")
     print(f"генериран: {snap.generated_at.astimezone():%Y-%m-%d %H:%M:%S}")
+    if snap.unpriced_models:
+        print(f"модели без цена (≥ = сумата е долна граница): "
+              f"{', '.join(sorted(map(str, snap.unpriced_models)))}")
     if snap.block:
         b = snap.block
         print("\n5h блок (активен):")
-        print(f"  cost          : ${b.cost_usd:.2f}")
+        print(f"  cost          : {_ge(b.unpriced)}${b.cost_usd:.2f}")
         print(f"  tokens        : {format_tokens(b.total_tokens)} ({b.total_tokens})")
         print(f"  прозорец      : {b.elapsed_pct:.0f}% изтекъл, {b.remaining_min} мин остават")
         if b.projected_cost is not None:
-            print(f"  прогноза cost : ${b.projected_cost:.2f}")
+            print(f"  прогноза cost : {_ge(b.unpriced)}${b.projected_cost:.2f}")
         if b.burn_cost_per_hour is not None:
-            print(f"  burn rate     : ${b.burn_cost_per_hour:.2f}/час")
+            print(f"  burn rate     : {_ge(b.unpriced)}${b.burn_cost_per_hour:.2f}/час")
         print(f"  модели        : {', '.join(b.models) or '-'}")
     else:
         print("\n5h блок: НЯМА активен (между сесии)")
 
     d = snap.daily
     print("\nДнес:")
-    print(f"  cost   : ${d.today_cost:.2f}")
+    print(f"  cost   : {_ge(d.today_unpriced)}${d.today_cost:.2f}")
     print(f"  tokens : {format_tokens(d.today_tokens)}")
     print("\nСедмица (7 дни):")
-    print(f"  cost   : ${d.week_cost:.2f}")
+    print(f"  cost   : {_ge(d.week_unpriced)}${d.week_cost:.2f}")
     print(f"  tokens : {format_tokens(d.week_tokens)}")
     return 0
 

@@ -26,7 +26,7 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 .\.venv\Scripts\python.exe tools\preview_layout.py
 ```
 
-Няма test suite/linter. Промени се верифицират през `display*.py` или `preview_layout.py`.
+Unit тестове (stdlib `unittest`, без pytest): `.\.venv\Scripts\python.exe -m unittest`. Няма linter. Layout-ът се верифицира през `display*.py` или `preview_layout.py`.
 
 ## Env vars
 

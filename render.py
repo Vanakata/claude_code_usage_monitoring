@@ -487,6 +487,16 @@ def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct, color,
         d.text((cx, cy + r + 18), sub, font=_font(FONT_REG, 11), fill=MUTED, anchor="ma")
 
 
+def _cost(value, unpriced: bool, suffix: str = ""):
+    """(текст, цвят) на сума. Модел без цена: кехлибар като „DATA OLD" в header-а, а
+    „≥" е долна граница — закръгляне нагоре би я надхвърлило, затова floor."""
+    if value is None:
+        return "—", TXT
+    if unpriced:
+        return f"≥${math.floor(value)}{suffix}", DB_AMBER
+    return f"${value:.0f}{suffix}", TXT
+
+
 def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
     """Right-side cost card: burn / block → проекция / today / week. Общ за focus modes."""
     _card(d, [x0, y0, x1, y1])
@@ -497,38 +507,40 @@ def _draw_cost_panel(d, x0: int, y0: int, x1: int, y1: int, snap) -> None:
     burn = block.burn_cost_per_hour if block else None
     block_cost = block.cost_usd if block else None
     block_proj = block.projected_cost if block else None
+    block_unpriced = bool(block and block.unpriced)
     today = daily.today_cost if daily else None
     week = daily.week_cost if daily else None
 
     y = y0 + 22
     d.text((x0 + pad, y), "BURN", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
-    burn_s = f"${burn:.0f}/h" if burn is not None else "—"
-    d.text((x1 - pad, y), burn_s, font=_font(FONT_BOLD, 18), fill=TXT, anchor="rm")
+    burn_s, burn_col = _cost(burn, block_unpriced, "/h")
+    d.text((x1 - pad, y), burn_s, font=_font(FONT_BOLD, 18), fill=burn_col, anchor="rm")
     y += 32
 
     d.text((x0 + pad, y), "BLOCK", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
-    block_s = f"${block_cost:.0f}" if block_cost is not None else "—"
-    d.text((x1 - pad, y), block_s, font=_font(FONT_BOLD, 16), fill=TXT, anchor="rm")
+    block_s, block_col = _cost(block_cost, block_unpriced)
+    d.text((x1 - pad, y), block_s, font=_font(FONT_BOLD, 16), fill=block_col, anchor="rm")
     y += 20
     if block_proj is not None:
         # Roboto Mono няма „→" (излиза празно) — „›" го има
         d.text((x0 + pad, y), "› proj", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
+        proj_s, proj_col = _cost(block_proj, block_unpriced)
         # червено ако прогнозата надхвърли $200 (daily cap-а на Max x20 за месец)
-        proj_col = DB_RED if block_proj > 200 else TXT
-        d.text((x1 - pad, y), f"${block_proj:.0f}",
-               font=_font(FONT_BOLD, 14), fill=proj_col, anchor="rm")
+        if block_proj > 200:
+            proj_col = DB_RED
+        d.text((x1 - pad, y), proj_s, font=_font(FONT_BOLD, 14), fill=proj_col, anchor="rm")
     y += 28
 
     d.line([x0 + pad, y, x1 - pad, y], fill=DIVIDER, width=1)
     y += 10
 
     d.text((x0 + pad, y), "today", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
-    d.text((x1 - pad, y), f"${today:.0f}" if today is not None else "—",
-           font=_font(FONT_BOLD, 14), fill=TXT, anchor="rm")
+    today_s, today_col = _cost(today, bool(daily and daily.today_unpriced))
+    d.text((x1 - pad, y), today_s, font=_font(FONT_BOLD, 14), fill=today_col, anchor="rm")
     y += 22
     d.text((x0 + pad, y), "week", font=_font(FONT_REG, 11), fill=MUTED, anchor="lm")
-    d.text((x1 - pad, y), f"${week:.0f}" if week is not None else "—",
-           font=_font(FONT_BOLD, 14), fill=TXT, anchor="rm")
+    week_s, week_col = _cost(week, bool(daily and daily.week_unpriced))
+    d.text((x1 - pad, y), week_s, font=_font(FONT_BOLD, 14), fill=week_col, anchor="rm")
 
 
 def _projected_pct(window, window_total_min: float):
