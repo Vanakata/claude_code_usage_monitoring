@@ -486,14 +486,33 @@ def _draw_big_ring(d, cx: int, cy: int, r: int, th: int, pct, color,
 
 
 _MINI_TEXT_INSET_PX = 5
+_SMALL_MINI_TEXT_GAP = 1  # px между ъгъла на числото и вътрешния ръб на mini-то (SmallTV)
+
+
+def _circle_fit_size(text: str, radius: float, max_size: int) -> int:
+    """Най-големият bold размер, при който ink bbox-ът на текста (центриран) влиза в
+    кръг с този радиус — ъглите, не само ширината. „52%" стига до ~18 px там, където
+    fit по ширина с отстъп дава 14."""
+    for s in range(max_size, 8, -1):
+        x0, y0, x1, y1 = _font(FONT_BOLD, s).getbbox(text, anchor="mm")
+        if max(math.hypot(x, y) for x in (x0, x1) for y in (y0, y1)) <= radius:
+            return s
+    return 9
 
 
 def _draw_mini_gauge(d, cx: int, cy: int, r: int, th: int, pct, color,
-                     center: str, label: str, sub: str, sub_fill) -> None:
-    """Side-bar gauge за focus mode (small WK/CTX в 5H focus и т.н.)."""
+                     center: str, label: str, sub: str, sub_fill,
+                     circle_fit: bool = False) -> None:
+    """Side-bar gauge за focus mode (small WK/CTX в 5H focus и т.н.).
+    `circle_fit` — числото се вписва в кръга (SmallTV: там mini-то е r=26 и fit-ът по
+    ширина го свиваше до 10–14 px). Turing остава на fit по ширина."""
     _aa_ring(d, cx, cy, r, th, pct, RING_TRACK, color)
-    fit = 2 * (r - th - _MINI_TEXT_INSET_PX)
-    size = next((s for s in range(20, 9, -1) if _font(FONT_BOLD, s).getlength(center) <= fit), 9)
+    if circle_fit:
+        size = _circle_fit_size(center, r - th - _SMALL_MINI_TEXT_GAP, 24)
+    else:
+        fit = 2 * (r - th - _MINI_TEXT_INSET_PX)
+        size = next((s for s in range(20, 9, -1)
+                     if _font(FONT_BOLD, s).getlength(center) <= fit), 9)
     d.text((cx, cy), center, font=_font(FONT_BOLD, size), fill=TXT, anchor="mm")
     d.text((cx, cy + r + 5), label, font=_font(FONT_BOLD, 12), fill=TXT, anchor="ma")
     if sub:
@@ -921,9 +940,9 @@ SMALL_ACCOUNT_Y = 230
 # кутията (200..218) — всичко над реда на акаунта.
 _S_GEO_BIG = (84, 118, 60, 14)
 # mini-тата: етикет + sub под горното свършват на y≈124, долното почва от y=136 и
-# неговият sub свършва на y≈218
-_S_GEO_MINI_T = (206, 72, 26, 8)
-_S_GEO_MINI_B = (206, 162, 26, 8)
+# неговият sub свършва на y≈218. th=6 (не 8): повече място за числото вътре.
+_S_GEO_MINI_T = (206, 72, 26, 6)
+_S_GEO_MINI_B = (206, 162, 26, 6)
 SMALL_RING_GEOM = {
     # calm: CTX долният ръб y=216 (WARN чертичката стърчи до 219, буквите на акаунта
     # почват от 222), етикетите CTX и /200K в ъглите на baseline 216
@@ -1092,7 +1111,7 @@ def _small_focus(d, mode: str, fh, wk, ring, session) -> None:
             col, center = _ring_color(pct), f"{pct:.0f}%" if pct is not None else "--"
             sub = uc._fmt_delta(win.remaining()) if win else "—"
         # без PACE чертичка: на r=26 изглежда като драскотина, а не като мярка
-        _draw_mini_gauge(d, *g, pct, col, center, _LABEL[key], sub, MUTED)
+        _draw_mini_gauge(d, *g, pct, col, center, _LABEL[key], sub, MUTED, circle_fit=True)
 
 
 def render_dashboard(usage, snap, w: int, h: int,
