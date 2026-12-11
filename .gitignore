@@ -35,6 +35,9 @@ work/bg-previews/
 # Preview на анимацията на пръстените (tools/preview_anim.py)
 work/anim-preview/
 
+# Preview на SmallTV кадъра (tools/preview_smalltv.py)
+work/smalltv-preview/
+
 # design preview артефакти (генерирани) + Claude Design zip
 work/design/out/
 /Claude Usage Physical Dashboard.zip

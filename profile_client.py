@@ -19,6 +19,7 @@ import urllib.error
 from dataclasses import dataclass
 from typing import Optional
 
+import usage_client as uc
 from usage_client import (CREDENTIALS_PATH, PROFILE_URL, UsageError, _get_json,
                            _read_token, refresh_or_adopt)
 
@@ -138,6 +139,19 @@ def _check_mismatch(p: Profile) -> None:
             # без имейла: редът излиза при всеки старт (и рестарт от watchdog-а)
             print("[profile] акаунтите пак съвпадат", file=sys.stderr)
         _warned = state
+
+
+def numbers_status(usage) -> Optional[str]:
+    """'match' / 'mismatch' / 'unknown' на числата към СЕГА — същото, което
+    run.py пише като `account.status` в usage_cache.json. None без числа.
+    Общо за двата дисплея (render.account_line). Чете само локални файлове
+    (credentials + ~/.claude.json), без HTTP."""
+    if usage is None:
+        return None
+    try:
+        return uc.current_status(usage, active_account()[0])
+    except (UsageError, OSError, ValueError):
+        return "unknown"  # fail-soft: „не знам" вместо „съвпада"
 
 
 def get_profile() -> Optional[Profile]:

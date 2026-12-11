@@ -285,7 +285,7 @@ def connect(port: str = COM_PORT) -> LcdCommRevA:
 def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     """Dashboard рендер (480x320), инкрементален -> без насичане.
 
-    Пълен кадър се рисува при connect, смяна на ден/тема/аларма/email/модел и
+    Пълен кадър се рисува при connect, смяна на ден/тема/аларма/акаунт/модел и
     **смяна на focus mode** (calm↔5h/wk/ctx). Иначе — само динамичните региони за
     активния mode (render_mod.BIG_DYN_REGIONS[mode]). След кадъра пръстен, който
     е скочил (виж _plan_sweeps), „дотичва" до новата стойност (_sweep). Pulse-ът
@@ -297,9 +297,10 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     today = date.today()
     theme = render_mod.theme_for_now()  # смяна на тема (ден/нощ) -> пълен redraw
     alarm_now = bool(render_mod.alarm_breaches(usage))  # аларма -> рамка/червен header
-    # email + mismatch флаг са в header-а (статичен регион) -> смяна на акаунта ИЛИ
-    # поява/изчезване на разминаването (червено "!") иска пълен redraw
-    email = (profile.email, bool(profile.mismatch_email)) if profile else None
+    # редът на акаунта е в header-а (статичен регион) -> смяна на акаунта ИЛИ на
+    # статуса на числата (червено "!" / кехлибарено "?") иска пълен redraw
+    account = pc.numbers_status(usage)
+    acct = render_mod.account_line(profile, account)
     # етикетът на модела също е в статичния header
     models = snap.block.models if snap and snap.block else []
     model = render_mod.model_label(models)
@@ -311,7 +312,7 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
                  or getattr(lcd, "_dash_day", None) != today
                  or getattr(lcd, "_dash_theme", "init") != theme
                  or alarm_now or getattr(lcd, "_dash_alarm", False) != alarm_now
-                 or getattr(lcd, "_dash_email", "init") != email
+                 or getattr(lcd, "_dash_email", "init") != acct
                  # snap=None (ccusage timeout) не е смяна на модела — иначе всеки
                  # timeout и възстановяване биха дали по два пълни кадъра
                  or (snap is not None and getattr(lcd, "_dash_model", "init") != model)
@@ -328,7 +329,8 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     def frame_at(ring_override=None, ctx_tip=tip):
         return render_mod.render_dashboard(usage, snap, 480, 320, profile=profile,
                                            session=session, mode=mode,
-                                           ring_override=ring_override, ctx_tip=ctx_tip)
+                                           ring_override=ring_override, ctx_tip=ctx_tip,
+                                           account=account)
 
     # кадърът на тика държи анимираните пръстени на началната стойност на sweep-а
     frame = frame_at({k: frm for k, (frm, _) in plan.items()})
@@ -339,7 +341,7 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
         lcd._dash_day = today
         lcd._dash_theme = theme
         lcd._dash_alarm = alarm_now
-        lcd._dash_email = email
+        lcd._dash_email = acct
         lcd._dash_model = model
         lcd._dash_mode = mode
     else:
