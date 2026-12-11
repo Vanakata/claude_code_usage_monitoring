@@ -446,8 +446,10 @@ def _fmt_eta_short(mins):
 
 
 def _draw_big_header(d, w: int, hh: int, hdr_fill, alarm: bool, breaches,
-                     models, profile, age) -> None:
-    """Общ header за всички big modes (calm + focus). `age` — виж usage_age_label."""
+                     models, profile, age, account=None) -> None:
+    """Общ header за всички big modes (calm + focus). `age` — виж usage_age_label.
+    Акаунтът е вдясно — същият ред като на SmallTV (account_line): винаги, с „!" /
+    „?" по статуса на числата. Моделът се мести в средата, за да има място."""
     d.rectangle([0, 0, w, hh], fill=hdr_fill)
     cy = hh // 2
     if alarm:
@@ -462,16 +464,14 @@ def _draw_big_header(d, w: int, hh: int, hdr_fill, alarm: bool, breaches,
     _aa_disk(d, 19.5, cy + 0.5, 5, DB_AMBER if age else ACCENT)
     d.text((32, cy), f"DATA {age} OLD" if age else "CLAUDE USAGE", font=_font(FONT_BOLD, 16),
            fill=DB_AMBER if age else HEADER_TXT, anchor="lm")
-    if profile and profile.email:
-        d.text((w // 2 + 20, cy), model_label(models),
-               font=_font(FONT_BOLD, 15), fill=ACCENT, anchor="mm")
-        d.text((w - 14, cy),
-               ("! " if profile.mismatch_email else "") + profile.email,
-               font=_font(FONT_REG, 12),
-               fill=L_RED if profile.mismatch_email else MUTED, anchor="rm")
-    else:
-        d.text((w - 14, cy), model_label(models),
-               font=_font(FONT_BOLD, 15), fill=ACCENT, anchor="rm")
+    mf = _font(FONT_BOLD, 15)
+    model = model_label(models)
+    mx = w // 2 + 20
+    d.text((mx, cy), model, font=mf, fill=ACCENT, anchor="mm")
+    prefix, text, col = account_line(profile, account)
+    f = _font(FONT_REG, 12)
+    max_px = (w - 14) - (mx + mf.getlength(model) / 2 + 12)
+    d.text((w - 14, cy), _fit_email(text, f, max_px, prefix), font=f, fill=col, anchor="rm")
 
 
 def _draw_big_ring(d, cx: int, cy: int, r: int, th: int, pct, color,
@@ -970,7 +970,7 @@ def _fit_email(email: str, font, max_px: float, prefix: str = "") -> str:
     return s + "…"
 
 
-def _account_line(profile, account):
+def account_line(profile, account):
     """(prefix, текст, цвят) на реда „чии са 5H/WK".
 
     `account` е статусът на числата ('match' / 'mismatch' / 'unknown', както
@@ -992,7 +992,7 @@ def _account_line(profile, account):
 def _small_account(d, w: int, profile, account) -> None:
     """Акаунтът — винаги, най-долу и центриран (Turing го има в header-а, lenti — долу
     вляво). При разминаване само цветът и „!" се сменят; slug-ът в header-а остава."""
-    prefix, text, col = _account_line(profile, account)
+    prefix, text, col = account_line(profile, account)
     f = _font(FONT_REG, 11)
     d.text((w // 2, SMALL_ACCOUNT_Y), _fit_email(text, f, w - 16, prefix), font=f, fill=col,
            anchor="ms")
@@ -1110,7 +1110,8 @@ def render_dashboard(usage, snap, w: int, h: int,
     Всичко извън пръстена (ETA, аларма, hint-ове) остава по реалните данни.
     `ctx_tip` (0..1) рисува светещ връх в края на CTX дъгата — фаза на pulse-а. Само big.
     `account` ('match' / 'mismatch' / 'unknown' / None) — статусът на акаунта на числата
-    (uc.current_status, смята го caller-ът: тук няма I/O). Само small, за реда на акаунта.
+    (pc.numbers_status, смята го caller-ът: тук няма I/O). И двата размера: header-ът
+    на big, редът най-долу на small — същият текст и цвят (account_line).
     """
     theme = theme_for_now()
     _apply_theme(theme)
@@ -1129,7 +1130,7 @@ def render_dashboard(usage, snap, w: int, h: int,
 
     if big:
         _draw_big_header(d, w, 44, DB_RED if alarm else NAVY, alarm, breaches, models,
-                         profile, usage_age_label(usage))
+                         profile, usage_age_label(usage), account)
         dispatch = {
             "5h": _big_focus_5h,
             "wk": _big_focus_wk,

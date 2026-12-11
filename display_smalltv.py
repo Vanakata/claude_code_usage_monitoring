@@ -213,18 +213,6 @@ def connect(_port: str = "") -> str:
     return BASE
 
 
-def _account_status(usage):
-    """'match' / 'mismatch' / 'unknown' на числата към СЕГА — същото, което
-    run.py пише като `account.status` в usage_cache.json. None без числа.
-    Чете само локални файлове (credentials + ~/.claude.json), без HTTP."""
-    if usage is None:
-        return None
-    try:
-        return uc.current_status(usage, pc.active_account()[0])
-    except (uc.UsageError, OSError, ValueError):
-        return "unknown"  # fail-soft: „не знам" вместо „съвпада"
-
-
 def render(_handle, usage, snap, session=None) -> None:
     """Рендира 240x240 кадър и го push-ва: upload -> show.
 
@@ -233,7 +221,7 @@ def render(_handle, usage, snap, session=None) -> None:
     непроменени credentials).
     Изгледът е по `CLAUDE_USAGE_SMALLTV_MODE`: 'dash' (default) е Turing layout-ът,
     свит до 240×240 — calm (5H/WK + CTX) или focus (голям пръстен + 2 mini), със
-    същата hysteresis и auto тема, плюс ред за акаунта (със статуса от _account_status).
+    същата hysteresis и auto тема, плюс ред за акаунта (със статуса от pc.numbers_status).
     'lenti' е terminal изгледът от Claude Design handoff-а (3 segmented ленти).
     'rings' връща стария дублиран 5H/WK изглед.
     """
@@ -247,7 +235,7 @@ def render(_handle, usage, snap, session=None) -> None:
         _focus_mode = render_mod.pick_focus_mode(usage, session, _focus_mode)
         frame = render_mod.render_dashboard(usage, snap, 240, 240, profile=profile,
                                             session=session, mode=_focus_mode,
-                                            account=_account_status(usage))
+                                            account=pc.numbers_status(usage))
     buf = io.BytesIO()
     frame.save(buf, format="JPEG", quality=JPEG_QUALITY)
     _upload_jpeg(buf.getvalue())

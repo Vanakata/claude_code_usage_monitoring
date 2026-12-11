@@ -335,7 +335,7 @@ class SmallTvFocusHysteresisTest(unittest.TestCase):
                 mock.patch.object(tv, "_upload_jpeg", lambda data: None), \
                 mock.patch.object(tv, "_get", lambda path: ""), \
                 mock.patch.object(tv.pc, "get_profile", lambda: None), \
-                mock.patch.object(tv, "_account_status", lambda usage: "unknown"), \
+                mock.patch.object(tv.pc, "numbers_status", lambda usage: "unknown"), \
                 mock.patch.object(tv.render_mod, "render_dashboard",
                                   side_effect=lambda *a, **k: frames.append(
                                       (k["mode"], k["account"]))
@@ -353,7 +353,7 @@ class SmallTvAccountStatusTest(unittest.TestCase):
         self.tv = tv
 
     def test_no_numbers_no_status(self):
-        self.assertIsNone(self.tv._account_status(None))
+        self.assertIsNone(self.tv.pc.numbers_status(None))
 
     def test_uses_current_status_against_the_active_account(self):
         calls = []
@@ -361,7 +361,7 @@ class SmallTvAccountStatusTest(unittest.TestCase):
                                lambda: ("uuid-active", "dev@example.com")), \
                 mock.patch.object(self.tv.uc, "current_status",
                                   lambda u, active: calls.append(active) or "mismatch"):
-            self.assertEqual(self.tv._account_status(_usage(10, 10)), "mismatch")
+            self.assertEqual(self.tv.pc.numbers_status(_usage(10, 10)), "mismatch")
         self.assertEqual(calls, ["uuid-active"])
 
     def test_real_chain_new_token_is_unknown(self):
@@ -372,7 +372,7 @@ class SmallTvAccountStatusTest(unittest.TestCase):
                                lambda: ("uuid-active", "dev@example.com")), \
                 mock.patch.object(self.tv.uc, "_read_token", lambda: "new-token"), \
                 mock.patch.object(self.tv.uc, "_numbers_token", "hash-of-old-token"):
-            status = self.tv._account_status(usage)
+            status = self.tv.pc.numbers_status(usage)
         self.assertEqual(status, "unknown")
         _, log = _texts(usage, _snap(), _session(50_000), profile=_profile(), account=status)
         self.assertIn(("? account", render.DB_AMBER), log)
@@ -385,13 +385,13 @@ class SmallTvAccountStatusTest(unittest.TestCase):
                                lambda: ("uuid-active", "dev@example.com")), \
                 mock.patch.object(self.tv.uc, "_read_token", lambda: "tok"), \
                 mock.patch.object(self.tv.uc, "_numbers_token", key):
-            self.assertEqual(self.tv._account_status(usage), "mismatch")
+            self.assertEqual(self.tv.pc.numbers_status(usage), "mismatch")
 
     def test_error_is_unknown_not_match(self):
         def boom(*_a):
             raise OSError("нечетим файл")
         with mock.patch.object(self.tv.pc, "active_account", boom):
-            self.assertEqual(self.tv._account_status(_usage(10, 10)), "unknown")
+            self.assertEqual(self.tv.pc.numbers_status(_usage(10, 10)), "unknown")
 
 
 class SmallTvDefaultModeTest(unittest.TestCase):
