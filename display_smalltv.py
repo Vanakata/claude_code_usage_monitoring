@@ -46,10 +46,10 @@ JPEG_QUALITY = 90
 BRIGHTNESS = int(os.environ.get("CLAUDE_USAGE_SMALLTV_BRIGHTNESS", "10"))
 # Screensaver: SmallTV няма истински ScreenOff -> черен кадър + минимална яркост.
 SLEEP_BRIGHTNESS = int(os.environ.get("CLAUDE_USAGE_SMALLTV_SLEEP_BRIGHTNESS", "-10"))
-# Изглед: 'lenti' (terminal segmented ленти; default), 'dash' (Turing layout-ът, свит
-# до 240×240 — пръстени + focus mode) или 'rings' (стария дублиран 5H/WK). dash става
-# default едва след като бъде видян на истинския дисплей (JPEG-ът там не е проверен).
-MODE = os.environ.get("CLAUDE_USAGE_SMALLTV_MODE", "lenti").lower()
+# Изглед: 'dash' (default — Turing layout-ът, свит до 240×240: пръстени + focus mode,
+# за да показват двата дисплея едно и също), 'lenti' (terminal segmented ленти) или
+# 'rings' (стария дублиран 5H/WK). Непознат mode пада на dash.
+MODE = os.environ.get("CLAUDE_USAGE_SMALLTV_MODE", "dash").lower()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BG_240 = os.path.join(HERE, "assets", "background_240.png")
@@ -231,23 +231,23 @@ def render(_handle, usage, snap, session=None) -> None:
     Profile (email/org) се чете на всеки tick през pc.get_profile() — реагира
     на `claude login` без рестарт. Mtime-кешът прави това евтино (без HTTP при
     непроменени credentials).
-    Изгледът е по `CLAUDE_USAGE_SMALLTV_MODE`: 'lenti' (default) е terminal изгледът
-    от Claude Design handoff-а (3 segmented ленти). 'dash' е Turing layout-ът, свит
-    до 240×240 — calm (5H/WK + CTX) или focus (голям пръстен + 2 mini), със същата
-    hysteresis и auto тема, плюс ред за акаунта (със статуса от _account_status).
+    Изгледът е по `CLAUDE_USAGE_SMALLTV_MODE`: 'dash' (default) е Turing layout-ът,
+    свит до 240×240 — calm (5H/WK + CTX) или focus (голям пръстен + 2 mini), със
+    същата hysteresis и auto тема, плюс ред за акаунта (със статуса от _account_status).
+    'lenti' е terminal изгледът от Claude Design handoff-а (3 segmented ленти).
     'rings' връща стария дублиран 5H/WK изглед.
     """
     global _focus_mode
     profile = pc.get_profile()
-    if MODE == "dash":
+    if MODE == "lenti":
+        frame = render_mod.render_smalltv_lenti(usage, snap, session=session, profile=profile)
+    elif MODE == "rings":
+        frame = render_mod.render_smalltv(usage, snap, _bg_img(), profile=profile)
+    else:
         _focus_mode = render_mod.pick_focus_mode(usage, session, _focus_mode)
         frame = render_mod.render_dashboard(usage, snap, 240, 240, profile=profile,
                                             session=session, mode=_focus_mode,
                                             account=_account_status(usage))
-    elif MODE == "rings":
-        frame = render_mod.render_smalltv(usage, snap, _bg_img(), profile=profile)
-    else:
-        frame = render_mod.render_smalltv_lenti(usage, snap, session=session, profile=profile)
     buf = io.BytesIO()
     frame.save(buf, format="JPEG", quality=JPEG_QUALITY)
     _upload_jpeg(buf.getvalue())

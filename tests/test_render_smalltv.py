@@ -395,9 +395,9 @@ class SmallTvAccountStatusTest(unittest.TestCase):
 
 
 class SmallTvDefaultModeTest(unittest.TestCase):
-    """С2: default-ът остава lenti, докато dash не бъде видян на живо."""
+    """Default-ът е dash: SmallTV показва същия изглед като Turing."""
 
-    def test_default_is_lenti(self):
+    def test_default_is_dash(self):
         import importlib
 
         import display_smalltv as tv
@@ -405,10 +405,10 @@ class SmallTvDefaultModeTest(unittest.TestCase):
             with mock.patch.dict(os.environ):
                 os.environ.pop("CLAUDE_USAGE_SMALLTV_MODE", None)
                 importlib.reload(tv)
-                self.assertEqual(tv.MODE, "lenti")
-                os.environ["CLAUDE_USAGE_SMALLTV_MODE"] = "dash"
-                importlib.reload(tv)
                 self.assertEqual(tv.MODE, "dash")
+                os.environ["CLAUDE_USAGE_SMALLTV_MODE"] = "lenti"
+                importlib.reload(tv)
+                self.assertEqual(tv.MODE, "lenti")
         finally:
             importlib.reload(tv)  # обратно към env-а на процеса
 

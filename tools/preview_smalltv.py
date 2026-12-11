@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Offline preview на SmallTV кадъра (240x240) без дисплей -> work/smalltv-preview/*.png.
 
-Минава през истинския render_dashboard (dash режим; default-ът на display_smalltv е lenti) с
+Минава през истинския render_dashboard (dash режим — default-ът на display_smalltv) с
 измислени данни: calm, focus 5H/WK/CTX, аларма, стари данни — в двете теми. Кадърът
 минава през същия JPEG като push-а (quality от display_smalltv), за да се види и
 какво прави компресията с градиента. Размерът на JPEG-а се печата.
