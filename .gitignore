@@ -22,6 +22,8 @@ work/tools/
 
 # Logs (turing-smart-screen logger writes log.log)
 *.log
+# завъртян run.log (run.log.1)
+*.log.[0-9]*
 
 # Runtime persist на последния добър /usage fetch (run.py)
 work/usage_cache.json
