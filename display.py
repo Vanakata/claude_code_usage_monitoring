@@ -35,6 +35,7 @@ import ccusage_client as cc  # noqa: E402
 import session_client as sc  # noqa: E402
 import usage_client as uc  # noqa: E402
 import profile_client as pc  # noqa: E402  — email/org (header overlay)
+import screensaver as saver  # noqa: E402  — гъбите в screensaver фазата
 import render as render_mod  # noqa: E402  — dashboard renderer (споделен; alias, че да не се сблъска с функцията render())
 
 # rtscts: ако MCU-то задържи CTS, write без timeout блокира целия процес завинаги.
@@ -396,6 +397,45 @@ def animate(lcd) -> float | None:
     # закъснели ли сме (SmallTV push в `both`, бавен serial) — без поредица наваксващи кадри
     lcd._pulse_due = max(lcd._pulse_due + PULSE_PHASE_SEC, now + PULSE_PHASE_SEC / 2)
     return max(0.0, lcd._pulse_due - time.monotonic())
+
+
+# Screensaver анимацията (гъбите): кадър на SAVER_FRAME_SEC между тиковете, само
+# променените плочки — черният фон стои, затова кадърът е ~1/3 от екрана.
+SAVER_FRAME_SEC = 0.2
+
+
+def saver_start(lcd) -> None:
+    lcd._saver_on = True
+    lcd._saver_t0 = time.monotonic()
+    lcd._saver_due = lcd._saver_t0  # първият кадър веднага, следващите през SAVER_FRAME_SEC
+    lcd._saver_prev = None  # първият кадър е пълен
+
+
+def saver_stop(lcd) -> None:
+    lcd._saver_on = False
+    lcd._saver_prev = None
+    lcd._dash_base = False  # dashboard-ът се рисува наново при следващия render()
+
+
+def saver_step(lcd) -> float | None:
+    """Следващият кадър на screensaver-а (run._idle_until го вика като animate()).
+
+    Връща след колко секунди да се извика пак, None ако screensaver-ът не върви.
+    Закъснее ли кадърът (бавен serial), не наваксваме — просто следващият е по-късно.
+    """
+    if not getattr(lcd, "_saver_on", False):
+        return None
+    now = time.monotonic()
+    if now < lcd._saver_due:
+        return lcd._saver_due - now
+    img = saver.frame(now - lcd._saver_t0, 480, 320)
+    if img is None:  # сцените изчезнаха — run.py ще мине на ScreenOff на следващия тик
+        return None
+    for box in saver.dirty_tiles(lcd._saver_prev, img):
+        lcd.DisplayPILImage(img.crop(box), box[0], box[1])
+    lcd._saver_prev = img
+    lcd._saver_due = max(lcd._saver_due + SAVER_FRAME_SEC, now + SAVER_FRAME_SEC / 2)
+    return max(0.0, lcd._saver_due - time.monotonic())
 
 
 def render_once() -> int:

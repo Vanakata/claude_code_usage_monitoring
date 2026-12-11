@@ -133,6 +133,19 @@ powershell -ExecutionPolicy Bypass -File tools\restart.ps1 -Stop   # kill + Disa
 
 Не ползвай `Stop-ScheduledTask` / End, докато нашият `run.py` е жив: той убива само conhost, python-ът остава, а 10 мин по-късно trigger-ът вдига втори процес срещу същия COM порт. Изключение: ако `restart.ps1` каже, че task-ът е още Running след 30 s, python-ът вече е убит и нещо друго държи конзолата. Тогава `Stop-ScheduledTask` е правилният изход, след него пак `restart.ps1`. По същата причина не пускай `run.py` ръчно, докато task-ът е enabled.
 
+### Screensaver
+
+След `CLAUDE_USAGE_IDLE_MIN` минути (30) без активност в Claude Code двата дисплея минават на анимация: гъбите от Canva тапетите „дишат“, преливат една в друга и около тях плават спори. След още `CLAUDE_USAGE_SAVER_MIN` минути (30) екраните стават черни. С `CLAUDE_USAGE_SAVER_MIN=0` се гасят веднага, както преди. На SmallTV-то анимацията е един GIF (~80 KB), качен веднъж; гъбата стои, движат се само спорите, защото flash-ът е почти пълен.
+
+Картинките не са в repo-то (public е). Сложи ги на всяка машина:
+
+```powershell
+.\.venv\Scripts\python.exe tools\import_screensaver.py lions_mane_b.png lions_mane_a.png fly_agaric.png
+.\.venv\Scripts\python.exe tools\preview_screensaver.py   # -> work\saver-preview\*.gif
+```
+
+Без тях screensaver-ът е просто черно.
+
 ## SmallTV Ultra — втори дисплей (HTTP/WiFi)
 
 GeekMagic SmallTV Ultra (240×240) е самостоятелно WiFi устройство — рендираме кадър на PC-то и го push-ваме по HTTP. Споделя `render.py` / `ccusage_client.py` / `usage_client.py` с Turing backend-а.

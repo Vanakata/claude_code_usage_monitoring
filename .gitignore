@@ -41,3 +41,7 @@ work/smalltv-preview/
 # design preview артефакти (генерирани) + Claude Design zip
 work/design/out/
 /Claude Usage Physical Dashboard.zip
+
+# Screensaver сцени (лични картинки от Canva; repo-то е public) — tools/import_screensaver.py
+assets/screensaver/
+work/saver-preview/
