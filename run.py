@@ -59,6 +59,7 @@ from serial.tools.list_ports import comports  # noqa: E402
 
 import ccusage_client as cc  # noqa: E402
 import profile_client as pc  # noqa: E402
+import screensaver as saver  # noqa: E402
 import session_client as sc  # noqa: E402
 import usage_client as uc  # noqa: E402
 
@@ -72,6 +73,9 @@ SETTLE_SECONDS = int(os.environ.get("CLAUDE_USAGE_SETTLE", "4"))  # MCU boot с�
 # Преди беше нощ 22-07 + ccusage активен блок: гасеше докато още работиш вечер, а
 # ccusage гърми на някои машини и тогава второто правило изобщо не хващаше.
 IDLE_MIN = int(os.environ.get("CLAUDE_USAGE_IDLE_MIN", "30"))
+# Между будно и черно: SAVER_MIN минути screensaver анимация (гъбите, screensaver.py).
+# 0 или празна assets/screensaver/ -> направо черно, както преди.
+SAVER_MIN = int(os.environ.get("CLAUDE_USAGE_SAVER_MIN", "30"))
 # Жив, но висящ процес е най-лошият случай: write_timeout помага само ако драйверът
 # спазва COMMTIMEOUTS (иначе pyserial чака IRP-то вечно), а task-ът е IgnoreNew и не го
 # подменя -> екранът замръзва за часове. Итерация над WATCHDOG_SEC -> stack в run.log +
@@ -82,8 +86,11 @@ IDLE_MIN = int(os.environ.get("CLAUDE_USAGE_IDLE_MIN", "30"))
 WATCHDOG_SEC = INTERVAL + 600
 
 
-def _should_sleep(now: datetime) -> bool:
-    """True когато дисплеят трябва да е ScreenOff (> IDLE_MIN без сесийна активност).
+AWAKE, SAVER, OFF = "awake", "saver", "off"
+
+
+def _screen_phase(now: datetime) -> str:
+    """AWAKE до IDLE_MIN без сесийна активност, после SAVER (анимация) за SAVER_MIN, после OFF.
 
     `now` е aware (UTC). При IO грешка не гадаем: оставяме дисплея буден.
     """
@@ -91,10 +98,15 @@ def _should_sleep(now: datetime) -> bool:
         last = sc.last_activity()
     except Exception as exc:
         print(f"[run] screensaver: last_activity недостъпен: {exc!r}", file=sys.stderr)
-        return False
+        return AWAKE
     if last is None:
-        return True  # няма нито една сесия -> няма какво да гледаш
-    return (now - last).total_seconds() > IDLE_MIN * 60
+        return OFF  # няма нито една сесия -> няма какво да гледаш
+    idle = (now - last).total_seconds()
+    if idle <= IDLE_MIN * 60:
+        return AWAKE
+    if idle <= (IDLE_MIN + SAVER_MIN) * 60 and saver.available():
+        return SAVER
+    return OFF
 
 
 def kill_turmo() -> None:
@@ -200,13 +212,29 @@ class TuringDriver:
                     time.sleep(SETTLE_SECONDS)  # MCU boot след replug
                     self.lcd = self.d.connect(port)
                 # screensaver: пропускаме render когато screen е off (спестява serial трафик
-                # и запазва MCU-то от излишни bitmap-и до чер екран)
-                if _should_sleep(datetime.now(timezone.utc)):
+                # и запазва MCU-то от излишни bitmap-и до чер екран). В SAVER фазата
+                # кадрите идват от animate() -> d.saver_step между тиковете.
+                phase = _screen_phase(datetime.now(timezone.utc))
+                saver_on = getattr(self.lcd, "_saver_on", False)
+                if phase == OFF:
+                    if saver_on:
+                        self.d.saver_stop(self.lcd)
                     if not getattr(self.lcd, "_screen_off", False):
                         self.lcd.ScreenOff()
                         self.lcd._screen_off = True
-                        print("[run] turing: screensaver ON")
+                        print("[run] turing: screensaver ON (черно)")
                     return
+                if phase == SAVER:
+                    if getattr(self.lcd, "_screen_off", False):
+                        self.lcd.ScreenOn()
+                        self.lcd._screen_off = False
+                    if not saver_on:
+                        self.d.saver_start(self.lcd)
+                        print("[run] turing: screensaver ON (анимация)")
+                    return
+                if saver_on:
+                    self.d.saver_stop(self.lcd)
+                    print("[run] turing: screensaver OFF")
                 if getattr(self.lcd, "_screen_off", False):
                     self.lcd.ScreenOn()
                     self.lcd._screen_off = False
@@ -228,11 +256,15 @@ class TuringDriver:
                 return
 
     def animate(self):
-        """Фаза на pulse-а между тиковете. Секунди до следващата или None (няма какво)."""
+        """Фаза на pulse-а (или кадър на screensaver-а) между тиковете. Секунди до
+        следващата или None (няма какво)."""
         if self.lcd is None or getattr(self.lcd, "_screen_off", False):
             return None
         try:
-            wait = self.d.animate(self.lcd)
+            if getattr(self.lcd, "_saver_on", False):
+                wait = self.d.saver_step(self.lcd)
+            else:
+                wait = self.d.animate(self.lcd)
         except Exception as exc:  # serial -> reconnect на следващия тик
             print(f"[run] turing грешка (анимация): {type(exc).__name__}: {str(exc)[:140]}",
                   file=sys.stderr)
@@ -272,33 +304,41 @@ class SmallTvDriver:
         self.handle = None
         self.push_interval = int(os.environ.get("CLAUDE_USAGE_SMALLTV_INTERVAL", "60"))
         self.last_push_at = 0.0
-        self.screen_off = False
+        self.phase = AWAKE   # какво показва дисплеят в момента
+        self.saver_idx = 0   # коя сцена е GIF-ът — редуват се при всяко заспиване
 
     def animate(self):
         return None  # SmallTV не се анимира (flash, JPEG push)
 
     def tick(self, usage, snap, session) -> None:
         now = time.monotonic()
-        sleep = _should_sleep(datetime.now(timezone.utc))
-        # cooldown само докато състоянието на screensaver-а не се сменя — заспиване/
-        # събуждане минава веднага, а не до 60s по-късно
-        if (self.handle is not None and sleep == self.screen_off
-                and (now - self.last_push_at) < self.push_interval):
+        phase = _screen_phase(datetime.now(timezone.utc))
+        # смяна на фазата минава веднага, а не до 60s по-късно. В SAVER/OFF няма какво
+        # да се праща повторно: GIF-ът се върти от ESP-то, черното си стои.
+        if self.handle is not None and phase == self.phase and (
+                phase != AWAKE or (now - self.last_push_at) < self.push_interval):
             return  # cooldown — щади flash-а
         try:
             if self.handle is None:
                 self.handle = self.backend.connect()  # cleanup + theme=3 + autoplay off + brt
-                self.screen_off = False  # connect() връща нормалната яркост
-            # screensaver — същото правило като Turing (_should_sleep)
-            if sleep:
-                if not self.screen_off:
+                self.phase = AWAKE  # connect() връща нормалната яркост
+            # screensaver — същото правило като Turing (_screen_phase)
+            if phase == OFF:
+                if self.phase != OFF:
                     self.backend.screen_off(self.handle)
-                    self.screen_off = True
-                    print("[run] smalltv: screensaver ON")
+                    self.phase = OFF
+                    print("[run] smalltv: screensaver ON (черно)")
                 return
-            if self.screen_off:
+            if phase == SAVER:
+                if self.phase != SAVER:
+                    ok = self.backend.screen_saver(self.handle, self.saver_idx)
+                    self.saver_idx += 1
+                    self.phase = SAVER  # и при неуспех: черно до края на фазата, без retry
+                    print("[run] smalltv: screensaver ON (" + ("анимация" if ok else "черно") + ")")
+                return
+            if self.phase != AWAKE:
                 self.backend.screen_on(self.handle)
-                self.screen_off = False
+                self.phase = AWAKE
                 print("[run] smalltv: screensaver OFF")
             self.backend.render(self.handle, usage, snap, session)
             self.last_push_at = now

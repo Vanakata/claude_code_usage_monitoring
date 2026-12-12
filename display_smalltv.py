@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import io
+import json
 import os
+import re
 import socket
 import sys
 import urllib.error
@@ -29,6 +31,7 @@ from PIL import Image
 import ccusage_client as cc
 import profile_client as pc
 import render as render_mod
+import screensaver as saver
 import session_client as sc
 import usage_client as uc
 
@@ -56,7 +59,9 @@ BG_240 = os.path.join(HERE, "assets", "background_240.png")
 IP_CACHE_PATH = os.path.join(HERE, "work", "smalltv_ip.txt")  # запомнено discovery IP
 
 # Наши файлове за чистене при старт (НЕ user pics като ezgif-*/spaceman.gif!)
-_OUR_FILES = ["claude_test.jpg"]
+_OUR_FILES = ["claude_test.jpg", "screensaver.gif"]
+SAVER_NAME = "screensaver.gif"  # GIF-ът на screensaver-а (screensaver.gif_bytes), презаписва се
+SAVER_FREE_MARGIN = 8 * 1024  # резерв на flash-а над размера на GIF-а
 
 
 class SmallTvError(RuntimeError):
@@ -65,6 +70,7 @@ class SmallTvError(RuntimeError):
 
 _bg = None
 _focus_mode = None  # hysteresis state за 'dash' (като lcd._focus_mode на Turing)
+_saver_left = False  # screensaver GIF-ът още е на flash-а (трие се след първия render)
 
 
 def _bg_img() -> Image.Image:
@@ -84,13 +90,17 @@ def _get(path: str, timeout: int = 8) -> str:
 
 def _upload_jpeg(jpeg: bytes, timeout: int = 20) -> None:
     """Multipart POST на JPEG като поле `file` с фиксирано име (презаписва)."""
+    _upload(jpeg, IMG_NAME, "image/jpeg", timeout)
+
+
+def _upload(data: bytes, name: str, ctype: str, timeout: int = 20) -> None:
     boundary = "----claudeusageSmallTV7913"
     pre = (
         f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="{IMG_NAME}"\r\n'
-        f"Content-Type: image/jpeg\r\n\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{name}"\r\n'
+        f"Content-Type: {ctype}\r\n\r\n"
     ).encode()
-    body = pre + jpeg + f"\r\n--{boundary}--\r\n".encode()
+    body = pre + data + f"\r\n--{boundary}--\r\n".encode()
     req = urllib.request.Request(
         f"{BASE}/doUpload?dir={IMG_DIR}", data=body, method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
@@ -240,6 +250,10 @@ def render(_handle, usage, snap, session=None) -> None:
     frame.save(buf, format="JPEG", quality=JPEG_QUALITY)
     _upload_jpeg(buf.getvalue())
     _get("/set?img=" + urllib.parse.quote(IMG_PATH, safe=""))
+    global _saver_left
+    if _saver_left:  # първият кадър след анимацията: GIF-ът вече не се показва
+        _delete_saver()
+        _saver_left = False
 
 
 def screen_off(_handle) -> None:
@@ -252,10 +266,62 @@ def screen_off(_handle) -> None:
     _upload_jpeg(buf.getvalue())
     _get("/set?img=" + urllib.parse.quote(IMG_PATH, safe=""))
     _get(f"/set?brt={SLEEP_BRIGHTNESS}")
+    _delete_saver()  # анимацията свърши -> flash-ът си връща ~80 KB
+
+
+def _saver_kb_on_device() -> int | None:
+    """Размерът (KB) на screensaver GIF-а според /filelist; None ако го няма."""
+    html = _get("/filelist?dir=" + IMG_DIR)
+    m = re.search(re.escape(SAVER_NAME) + r"</a></td><td>(\d+)<", html)
+    return int(m.group(1)) if m else None
+
+
+def _delete_saver() -> None:
+    try:
+        _get("/delete?file=" + urllib.parse.quote(IMG_DIR + SAVER_NAME, safe=""))
+    except SmallTvError:
+        pass  # липсва -> ок
+
+
+def screen_saver(handle, idx: int) -> bool:
+    """Screensaver анимация: сцена `idx` като зациклен GIF, качен веднъж -> ESP-то го върти.
+
+    Flash-ът е почти пълен с чужди картинки, а upload, който не се побира, връща OK и
+    оставя празен файл (видяно на живо). Затова: трием стария, сверяваме свободното място
+    (/space.json) и след upload-а — размера в /filelist. При неуспех минава на
+    screen_off() и връща False — без повторни upload-и на всеки тик.
+    """
+    data = saver.gif_bytes(idx)
+    why = "няма сцени в assets/screensaver/"
+    if data:
+        try:
+            _delete_saver()
+            free = int(json.loads(_get("/space.json")).get("free", 0))
+            if free < len(data) + SAVER_FREE_MARGIN:
+                why = f"няма място: GIF {len(data) // 1024} KB, свободни {free // 1024} KB"
+            else:
+                _upload(data, SAVER_NAME, "image/gif", timeout=60)
+                if (_saver_kb_on_device() or 0) > 0:
+                    global _saver_left
+                    _saver_left = True
+                    _get("/set?img=" + urllib.parse.quote(IMG_DIR + SAVER_NAME, safe=""))
+                    _get(f"/set?brt={BRIGHTNESS}")
+                    return True
+                _delete_saver()
+                why = f"GIF-ът ({len(data) // 1024} KB) се записа празен"
+        except (SmallTvError, ValueError) as exc:
+            why = f"{type(exc).__name__}: {exc}"
+    print(f"[smalltv] screensaver анимация: {why} — черен екран", file=sys.stderr)
+    screen_off(handle)
+    return False
 
 
 def screen_on(_handle) -> None:
-    """Screensaver OFF: връща нормалната яркост; кадърът идва със следващия render()."""
+    """Screensaver OFF: връща нормалната яркост; кадърът идва със следващия render().
+
+    GIF-ът на анимацията се трие: с него на flash-а остават ~24 KB, тясно за презаписа
+    на dashboard.jpg. Трием го след render-а (run.py вика render веднага след това).
+    """
     _get(f"/set?brt={BRIGHTNESS}")
 
 
