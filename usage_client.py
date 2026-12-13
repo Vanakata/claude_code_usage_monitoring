@@ -27,7 +27,28 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
-CREDENTIALS_PATH = os.path.expanduser("~/.claude/.credentials.json")
+
+
+def resolve_credentials_path() -> str:
+    """Кой .credentials.json ползваме (приоритет: env > личния dir > default).
+
+    1. CLAUDE_USAGE_CREDENTIALS — пълен път (изрично override).
+    2. ~/.claude-personal/.credentials.json, ако съществува (CLAUDE_CONFIG_DIR на
+       личния CLI) — дисплеят показва личния акаунт, не служебния.
+    3. ~/.claude/.credentials.json — машини без personal dir (лаптопът).
+    """
+    env = os.environ.get("CLAUDE_USAGE_CREDENTIALS", "").strip()
+    if env:
+        return os.path.expanduser(env)
+    personal = os.path.expanduser("~/.claude-personal/.credentials.json")
+    if os.path.isfile(personal):
+        return personal
+    return os.path.expanduser("~/.claude/.credentials.json")
+
+
+# Избира се веднъж при import; refresh-ът пише обратно в СЪЩИЯ файл.
+CREDENTIALS_PATH = resolve_credentials_path()
+print(f"[usage] credentials: {CREDENTIALS_PATH}")  # само пътят, без token-и
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 # Чий е token-ът (account.uuid). Ползва се и от profile_client за email/org.
 PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
@@ -365,11 +386,16 @@ def save_cache(u: Usage, active_uuid: str = "", status: Optional[str] = None) ->
     return True
 
 
-def load_cache() -> Optional[Usage]:
+def load_cache(active_uuid: str = "") -> Optional[Usage]:
     """Последният persist-нат fetch; None при липсващ/счупен/стар кеш.
 
     Прозорец с отминал resets_at се нулира — лимитът реално се е reset-нал,
     старият % би лъгал (особено 5h при кеш отпреди часове).
+
+    `active_uuid` = акаунтът от config dir-а на credentials-а (локално, без мрежа:
+    profile_client.active_account()). Кеш с друг account.uuid се хвърля — след смяна
+    на акаунта процентите на стария не бива да се показват. Неизвестна страна
+    (кеш без uuid или празен active_uuid) -> кешът се пази.
     """
     try:
         with open(CACHE_PATH, encoding="utf-8") as f:
@@ -395,6 +421,9 @@ def load_cache() -> Optional[Usage]:
                    if acc.get("uuid") and acc.get("checked_at") else None)
     except (TypeError, ValueError):
         checked = None
+    cached_uuid = acc.get("uuid") or ""
+    if active_uuid and cached_uuid and cached_uuid != active_uuid:
+        return None
     return Usage(five_hour=_win(data.get("five_hour")),
                  seven_day=_win(data.get("seven_day")),
                  generated_at=gen,

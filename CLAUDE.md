@@ -46,6 +46,7 @@ Unit тестове (stdlib `unittest`, без pytest): `.\.venv\Scripts\python.
 | `CLAUDE_USAGE_LAT` / `_LON` | `42.70` / `23.32` | локация за auto theme (София; изток +) |
 | `CLAUDE_USAGE_ALARM_PCT` | `95` | праг за червена аларма + рамка |
 | `CLAUDE_USAGE_SETTLE` | `4` | сек. чакане след replug (MCU boot) |
+| `CLAUDE_USAGE_CREDENTIALS` | _(auto)_ | пълен път до `.credentials.json`. Празно → `~/.claude-personal/.credentials.json` ако съществува, иначе `~/.claude/.credentials.json` |
 
 ## Архитектура
 
@@ -89,7 +90,7 @@ profile_client  ─┘                                ▲
 
 Headers и за двата GET-а: `Authorization: Bearer <oauth>`, `anthropic-beta: oauth-2025-04-20`. Token се чете от `~/.claude/.credentials.json` → `claudeAiOauth.accessToken`. **На 401 автоматичен refresh → retry**; credentials се пишат атомарно (`.tmp` + `os.replace`), за да не corrupt-нат при паралелен Claude Code refresh.
 
-**Кой акаунт се показва** = този, в който Claude Code на ТАЗИ машина е логнат (interactive `claude login`, не API key). Реално = акаунтът на token-а в `.credentials.json`, който може да се разминава с `~/.claude.json` → `oauthAccount` (той е само кеш за UI). `profile_client` ги сверява по account UUID: при разминаване логва `[profile] ВНИМАНИЕ` и email-ът на екрана излиза червен с `!`. Оправя се с `/login`.
+**Кой акаунт се показва** = акаунтът на token-а в избрания `.credentials.json` (`usage_client.resolve_credentials_path`: env `CLAUDE_USAGE_CREDENTIALS` > `~/.claude-personal/` ако съществува > `~/.claude/`; изборът се логва веднъж при старт като `[usage] credentials: <път>`, 401-refresh пише обратно в СЪЩИЯ файл). Така дисплеят може да следва личния Pro акаунт, докато основният CLI е логнат на служебния. Референцията за сверка е `<dir на credentials>/.claude.json` → `oauthAccount`, ако го има, иначе `~/.claude.json` (`profile_client.resolve_claude_json_path`; той е само кеш за UI). `profile_client` ги сверява по account UUID: при разминаване логва `[profile] ВНИМАНИЕ` и email-ът на екрана излиза червен с `!`. Оправя се с `/login`. `load_cache()` хвърля диск кеша, ако `account.uuid` в него ≠ активния акаунт (локално, без мрежа; празен uuid от която и да е страна → кешът се пази), за да не се показват % на предишен акаунт след смяна.
 
 ## Hardware уловки
 
