@@ -40,10 +40,10 @@ def resolve_credentials_path() -> str:
     env = os.environ.get("CLAUDE_USAGE_CREDENTIALS", "").strip()
     if env:
         return os.path.expanduser(env)
-    personal = os.path.expanduser("~/.claude-personal/.credentials.json")
+    personal = os.path.join(os.path.expanduser("~"), ".claude-personal", ".credentials.json")
     if os.path.isfile(personal):
         return personal
-    return os.path.expanduser("~/.claude/.credentials.json")
+    return os.path.join(os.path.expanduser("~"), ".claude", ".credentials.json")
 
 
 # Избира се веднъж при import; refresh-ът пише обратно в СЪЩИЯ файл.
