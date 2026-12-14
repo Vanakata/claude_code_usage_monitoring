@@ -35,6 +35,9 @@ TIMEOUT_SEC = 2.0
 # Бързо одобрение е waiting -> busy за 1-2 s. Сесия влиза в списъка, чак след като
 # чака толкова (по statusUpdatedAt), иначе екранът се мята на чакащите за цял тик.
 ENTER_AFTER_SEC = int(os.environ.get("CLAUDE_USAGE_WAIT_ENTER_SEC", "10"))
+# Спрял Desktop turn остава „action“, докато не отвориш сесията в Desktop: изоставен таб
+# иначе държи екрана буден на чакащите безкрайно (решение на Иван, 14.12). Само за action.
+ACTION_MAX_SEC = 2 * 3600
 
 KIND_ORDER = {"approval": 0, "answer": 1, "action": 2}
 
@@ -50,7 +53,7 @@ class DevBookError(Exception):
 class WaitingSession:
     project: str               # папката от cwd (devBook я дава като `project`)
     kind: str                  # "approval" | "answer" | "action" (KIND_ORDER)
-    since: Optional[datetime]  # aware; statusUpdatedAt -> updatedAt -> startedAt
+    since: Optional[datetime]  # aware; (action: turn.endedAt) -> statusUpdatedAt -> updatedAt -> startedAt
     title: Optional[str]       # заглавието на разговора, иначе името на сесията
     pid: int
 
@@ -115,17 +118,26 @@ def parse(payload) -> List[WaitingSession]:
 
 
 def is_due(session: WaitingSession, now: datetime) -> bool:
-    """Чака ли поне ENTER_AFTER_SEC. Без време не можем да кажем -> брои се."""
-    return session.since is None or (now - session.since).total_seconds() >= ENTER_AFTER_SEC
+    """Брои ли се сега: чака поне ENTER_AFTER_SEC, а действие — под ACTION_MAX_SEC.
+    Без време не можем да кажем -> брои се."""
+    if session.since is None:
+        return True
+    age = (now - session.since).total_seconds()
+    return age >= ENTER_AFTER_SEC and (session.kind != "action" or age < ACTION_MAX_SEC)
 
 
 def _session(project: dict, item: dict) -> WaitingSession:
-    times = (_time(item.get(k)) for k in ("statusUpdatedAt", "updatedAt", "startedAt"))
+    raw = [item.get(k) for k in ("statusUpdatedAt", "updatedAt", "startedAt")]
+    turn = item.get("turn")
+    if item["wait"] == "action" and isinstance(turn, dict):
+        # краят на turn-а по файла на Desktop (lastTurnEdgeAt) — откогато чака действие;
+        # statusUpdatedAt е последният запис на статус и може да се е преместил след това
+        raw.insert(0, turn.get("endedAt"))
     return WaitingSession(
         project=(_text(project.get("project")) or _folder(item.get("cwd"))
                  or _folder(project.get("cwd")) or "?"),
         kind=item["wait"],
-        since=next((t for t in times if t), None),
+        since=next((t for t in map(_time, raw) if t), None),
         title=_text(item.get("title")) or _text(item.get("name")),
         pid=int(item.get("pid") or 0))
 

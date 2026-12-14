@@ -94,7 +94,7 @@ WAITING = wc.parse({"projects": [
     _w("mobile-app-with-a-rather-long-folder-name", "answer", 7,
        "Push нотификациите не идват на Android 15 след смяната на FCM ключа и "
        "трябва да решим дали да върнем стария ключ или да преиздадем"),
-    _w("infra", "action", 1500, None),
+    _w("infra", "answer", 1500, None),
     _w("reports", None, 2, "работи — не е в списъка", state="working"),
     _w("settings-panel", None, 30, "отворен /config — не е в списъка"),
 ]})

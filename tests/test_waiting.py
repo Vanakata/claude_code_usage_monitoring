@@ -108,6 +108,29 @@ class DueTest(unittest.TestCase):
             self.assertTrue(wc.is_due(self._s(None), NOW))  # без време — брои се
             self.assertFalse(wc.is_due(self._s(NOW + timedelta(seconds=30)), NOW))
 
+    def test_action_capped_at_two_hours_others_not(self):
+        """Решение на Иван (14.12): спрял и неотворен Desktop turn — най-много 2 часа."""
+        def s(kind, mins):
+            return wc.WaitingSession("p", kind, NOW - timedelta(minutes=mins), None, 1)
+        self.assertTrue(wc.is_due(s("action", 119), NOW))
+        self.assertFalse(wc.is_due(s("action", 120), NOW))
+        self.assertFalse(wc.is_due(s("action", 600), NOW))
+        self.assertTrue(wc.is_due(s("approval", 600), NOW))
+        self.assertTrue(wc.is_due(s("answer", 600), NOW))
+
+    def test_action_counts_from_turn_end_not_last_status_write(self):
+        turn = {"verdict": "blocked", "endedAt": _iso(180), "seen": False}
+        action = _item(1, wait="action", mins=30, turn=turn)
+        approval = _item(2, wait="approval", mins=30, turn=turn)  # turn-ът е само за action
+        got = {s.pid: s.since for s in wc.parse(_payload(("a", [action, approval])))}
+        self.assertEqual(got[1], NOW - timedelta(minutes=180))
+        self.assertEqual(got[2], NOW - timedelta(minutes=30))
+        with mock.patch.object(wc, "_get", return_value=_payload(("a", [action, approval]))):
+            self.assertEqual([s.pid for s in wc.fetch(NOW)], [2])
+        no_end = _item(3, wait="action", mins=30, turn={"verdict": "blocked", "endedAt": None})
+        self.assertEqual(wc.parse(_payload(("a", [no_end])))[0].since,
+                         NOW - timedelta(minutes=30))
+
     def test_fetch_drops_quick_approvals(self):
         payload = _payload(("a", [_item(1, mins=0.05), _item(2, mins=0.5)]))
         with mock.patch.object(wc, "_get", return_value=payload), \
