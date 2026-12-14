@@ -58,7 +58,7 @@ SCENES = {
     "focus_5h": (usage_of(88, 52, h5=(1, 5)), session_of(96_000, others=1)),
     "focus_wk": (usage_of(34, 87, wk_days=1), session_of(61_000)),
     "focus_ctx_warn": (usage_of(46, 30), session_of(sc.CTX_WARN + 10_000)),
-    "focus_ctx_crit": (usage_of(46, 30), session_of(sc.CTX_LIMIT + 5_000)),
+    "focus_ctx_crit": (usage_of(46, 30), session_of(sc.ctx_limit_of("claude-opus-4-8")[0] + 5_000)),
     "alarm": (usage_of(97, 71, h5=(0, 38)), session_of(130_000)),
 }
 
