@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,27 +29,59 @@ STALE_AFTER_SEC = int(os.environ.get("CLAUDE_USAGE_SESSION_STALE", "300"))  # 5 
 # (след /handoff) спира да пише, а иначе би държала „HANDOFF NOW" до STALE_AFTER_SEC.
 CONTEND_SEC = 90
 
-# Prag-овете са aligned с oss-skills/context-budget-watch hook-а: той калибрира
-# threshold = p25 на наблюдените compact_boundary.preTokens (clamp 150K..900K,
-# fallback 150K), и говори на всеки +200K band над него. Display-ът mirror-ва:
-#   WARN   = hook threshold (hook-ът проговорва)
-#   LIMIT  = threshold + 200K (hook-ът ескалира на band 1)
+# Prag-овете са aligned с oss-skills/context-budget-watch hook-а: той проговаря на
+# CLAUDE_HANDOFF_WARN_TOKENS, ако е зададен, иначе на калибрирания threshold = p25 на
+# наблюдените compact_boundary.preTokens (clamp 150K..900K, fallback 150K), и говори
+# на всеки +200K band над него. Display-ът mirror-ва:
+#   WARN   = където hook-ът проговаря
+#   LIMIT  = WARN + 200K (hook-ът ескалира на band 1)
 # Env CLAUDE_USAGE_CTX_WARN/LIMIT override-ват.
 HOOK_CACHE = HOME / ".claude" / "handoffs" / ".context-calibration.json"
 HOOK_FLOOR = 150_000
 HOOK_BAND = 200_000
+HOOK_WARN_VAR = "CLAUDE_HANDOFF_WARN_TOKENS"
+CLAUDE_SETTINGS = HOME / ".claude" / "settings.json"
+# [int]::TryParse на hook-а: празно място и знак около ASCII цифри, без `_` и `k`
+_DOTNET_INT = re.compile(r"[\t-\r ]*[+-]?[0-9]+[\t-\r ]*")
+_INT32_MAX = 2**31 - 1
 
 
-def _hook_threshold() -> int:
-    """Калибрирания warn-prag от context-budget hook-cache. Fallback FLOOR."""
+def _hook_threshold() -> Optional[int]:
+    """Калибрирания warn-prag от context-budget hook-cache; None ако го няма."""
     try:
         data = json.loads(HOOK_CACHE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):  # иначе AttributeError при import → run.py не тръгва
-            return HOOK_FLOOR
-        t = int(data.get("threshold") or HOOK_FLOOR)
-        return max(HOOK_FLOOR, t)
+            return None
+        t = int(data.get("threshold") or 0)
+        return max(HOOK_FLOOR, t) if t else None
     except (OSError, ValueError, TypeError, OverflowError):
-        return HOOK_FLOOR
+        return None
+
+
+def _settings_env() -> dict:
+    """env блокът на ~/.claude/settings.json. Claude Code го подава само на своите процеси,
+    а мониторът тръгва от Task Scheduler — затова се чете от файла."""
+    try:
+        data = json.loads(CLAUDE_SETTINGS.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    env = data.get("env") if isinstance(data, dict) else None
+    return env if isinstance(env, dict) else {}
+
+
+def _hook_override() -> Optional[int]:
+    """CLAUDE_HANDOFF_WARN_TOKENS, както го вижда hook-ът: от env блока на settings.json,
+    иначе от env-а на процеса. Невалидна стойност в settings.json не пада на процесния
+    env — Claude Code я е подменил, и hook-ът минава на калибрацията."""
+    env = _settings_env()
+    raw = env[HOOK_WARN_VAR] if HOOK_WARN_VAR in env else os.environ.get(HOOK_WARN_VAR)
+    if raw is None or not _DOTNET_INT.fullmatch(str(raw)):
+        return None
+    try:
+        n = int(str(raw))
+    except ValueError:  # над 4300 цифри int() хвърля, а TryParse връща false
+        return None
+    return n if 0 < n <= _INT32_MAX else None
 
 
 def _env_int_or(name: str, default: int) -> int:
@@ -59,7 +92,16 @@ def _env_int_or(name: str, default: int) -> int:
         return default
 
 
-CTX_WARN = _env_int_or("CLAUDE_USAGE_CTX_WARN", _hook_threshold())
+def _ctx_warn() -> Tuple[int, str]:
+    for value, source in ((_env_int_or("CLAUDE_USAGE_CTX_WARN", 0), "CLAUDE_USAGE_CTX_WARN"),
+                          (_hook_override(), HOOK_WARN_VAR),
+                          (_hook_threshold(), "калибрацията на hook-а")):
+        if value:
+            return value, source
+    return HOOK_FLOOR, "floor-а на hook-а"
+
+
+CTX_WARN, CTX_WARN_SOURCE = _ctx_warn()
 CTX_LIMIT = _env_int_or("CLAUDE_USAGE_CTX_LIMIT", CTX_WARN + HOOK_BAND)
 
 # Последният assistant reply обикновено е <5KB; 64KB tail е с голям запас.
@@ -302,6 +344,8 @@ def display_slug(slug: str) -> str:
 
 
 def _cli() -> int:
+    print(f"WARN:    {CTX_WARN} ({CTX_WARN_SOURCE})")
+    print(f"LIMIT:   {CTX_LIMIT}")
     ctx = fetch()
     if ctx is None:
         print("(no active session in last 5 min)")

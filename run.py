@@ -451,7 +451,8 @@ def _loop(drivers) -> int:
 
 def main() -> int:
     target = os.environ.get("CLAUDE_USAGE_TARGET", "turing").lower()
-    print(f"[run] target={target} — интервал {INTERVAL}s")
+    print(f"[run] target={target} — интервал {INTERVAL}s, "
+          f"CTX warn {sc.CTX_WARN // 1000}K от {sc.CTX_WARN_SOURCE}")
     if target == "smalltv":
         drivers = [SmallTvDriver()]
     elif target == "both":

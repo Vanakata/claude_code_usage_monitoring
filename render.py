@@ -234,7 +234,7 @@ FOCUS_5H_ENTER = int(os.environ.get("CLAUDE_USAGE_FOCUS_5H_ENTER", "85"))
 FOCUS_5H_EXIT = int(os.environ.get("CLAUDE_USAGE_FOCUS_5H_EXIT", "80"))
 FOCUS_WK_ENTER = int(os.environ.get("CLAUDE_USAGE_FOCUS_WK_ENTER", "85"))
 FOCUS_WK_EXIT = int(os.environ.get("CLAUDE_USAGE_FOCUS_WK_EXIT", "80"))
-# Focus ENTER/EXIT дериват от sc.CTX_WARN (което идва от hook-калибрацията).
+# Focus ENTER/EXIT дериват от sc.CTX_WARN (където проговаря hook-ът).
 # Default: ENTER е 50K под WARN (вижда се още преди hook-ът да проговори),
 # EXIT е още 50K по-ниско за hysteresis buffer. Env override-ват директно.
 FOCUS_CTX_ENTER = int(os.environ.get("CLAUDE_USAGE_FOCUS_CTX_ENTER", "0")) \
