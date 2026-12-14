@@ -225,6 +225,10 @@ class TuringDriver:
         import display as d
         self.d = d
         self.lcd = None
+        # False само когато tick-ът не е намерил дисплея (няма порт / зает). Drop при
+        # serial/render грешка (и в animate()) не е отсъствие: следващият tick го вдига
+        # и рисува числата, т.е. fetch-ът трябва да продължи. До първия tick — тук е.
+        self.present = True
         kill_turmo()  # разчисти порта при старт
 
     def tick(self, usage, snap, session, waiting=()) -> None:
@@ -236,12 +240,15 @@ class TuringDriver:
                 if self.lcd is None:
                     port = _resolve_port()
                     if port is None:
+                        self.present = False
                         print("[run] turing: дисплеят не е намерен — пропускам", file=sys.stderr)
                         return
                     if not _ensure_free(port):
+                        self.present = False
                         return
                     time.sleep(SETTLE_SECONDS)  # MCU boot след replug
                     self.lcd = self.d.connect(port)
+                self.present = True
                 # screensaver: пропускаме render когато screen е off (спестява serial трафик
                 # и запазва MCU-то от излишни bitmap-и до чер екран). В SAVER фазата
                 # кадрите идват от animate() -> d.saver_step между тиковете.
@@ -345,6 +352,7 @@ class SmallTvDriver:
         self.last_push_at = 0.0
         self.phase = AWAKE   # какво показва дисплеят в момента
         self.saver_idx = 0   # коя сцена е GIF-ът — редуват се при всяко заспиване
+        self.present = True  # като при Turing: False само когато connect() не стига до него
 
     def animate(self):
         return None  # SmallTV не се анимира (flash, JPEG push)
@@ -359,8 +367,13 @@ class SmallTvDriver:
             return  # cooldown — щади flash-а
         try:
             if self.handle is None:
-                self.handle = self.backend.connect()  # cleanup + theme=3 + autoplay off + brt
+                try:
+                    self.handle = self.backend.connect()  # cleanup + theme=3 + autoplay off + brt
+                except self.backend.SmallTvError:
+                    self.present = False
+                    raise
                 self.phase = AWAKE  # connect() връща нормалната яркост
+            self.present = True
             # screensaver — същото правило като Turing (_screen_phase)
             if phase == OFF:
                 if self.phase != OFF:
@@ -425,6 +438,18 @@ def _stale(u) -> bool:
     return age > uc.CACHE_MAX_AGE
 
 
+def _shows_usage(drivers) -> bool:
+    """Друга машина с monitor на същия CLI login дърпа същия акаунт, а /usage 429-ва
+    (14.12 — с Retry-After до час): машина с изключен/недостъпен дисплей или черен екран
+    (никой не работи на нея) не бива да изпразва лимита на тази, на която работиш.
+    Чакаща сесия буди Turing-а и от screensaver-а, но gate-а не отваря: одобрение няма
+    таван, а оставено вечерта би дърпало цяла нощ. Алармата там е от кеша (Иван, 14.12).
+    Без дисплей фазата не се смята — тя сканира транскриптите.
+    """
+    return (any(drv.present for drv in drivers)
+            and _screen_phase(datetime.now(timezone.utc)) == AWAKE)
+
+
 def _idle_until(deadline: float, drivers) -> None:
     """Чака до deadline-а (monotonic), като между тиковете дава на driver-ите да
     анимират (pulse на Turing). Синхронно, без threads — serial-ът не е thread-safe.
@@ -449,6 +474,7 @@ def _loop(drivers) -> int:
     # Кешът покрива дупката, а 12h правилото пази от замразени числа за дни.
     penalty = 0  # 429 backoff множител: 1, 2, 4, 8, 16 → cap 30
     next_fetch = 0.0  # monotonic deadline; 0 = дърпай веднага при старт
+    logged_shows = None
     # devBook само ако някой дисплей показва чакащите (SmallTV машината не го пита)
     feed = _WaitingFeed() if any(drv.shows_waiting for drv in drivers) else None
     try:
@@ -457,7 +483,13 @@ def _loop(drivers) -> int:
             faulthandler.dump_traceback_later(WATCHDOG_SEC, exit=True)
             now_m = time.monotonic()
             fresh = False
-            if now_m >= next_fetch:
+            shows = _shows_usage(drivers)
+            if shows != logged_shows:
+                logged_shows = shows
+                print("[run] usage: " + ("дърпам — има буден дисплей" if shows else
+                                         "пауза — няма дисплей или екранът спи"))
+            # пауза не мести next_fetch: при събуждане дърпа веднага, но 429 backoff-ът важи
+            if shows and now_m >= next_fetch:
                 try:
                     last_usage = uc.fetch_usage()
                     fresh = True
@@ -480,6 +512,7 @@ def _loop(drivers) -> int:
                       f"вместо замразени числа", file=sys.stderr)
                 last_usage = None
             if last_usage is not None:
+                last_usage = uc.expire_windows(last_usage, datetime.now(timezone.utc))
                 # account (uuid от token-а на числата + статус) влиза в кеша при всеки
                 # fetch, а status-ът се пресмята на ВСЕКИ цикъл (и в 429 backoff) —
                 # смяна на login насред изчакването не оставя стар `match` на диска
