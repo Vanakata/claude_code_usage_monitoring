@@ -23,7 +23,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -178,6 +178,10 @@ def _parse_window(obj: Optional[dict]) -> UsageWindow:
             dt = datetime.fromisoformat(resets.replace("Z", "+00:00"))
         except ValueError:
             dt = None
+    if dt is not None and dt.tzinfo is None:
+        # без offset -> UTC: naive срещу aware сравнение (expire_windows в loop-а, извън
+        # try) е TypeError, който сваля процеса при всеки рестарт
+        dt = dt.replace(tzinfo=timezone.utc)
     return UsageWindow(utilization=float(util) if util is not None else 0.0, resets_at=dt)
 
 
@@ -365,6 +369,25 @@ def save_cache(u: Usage, active_uuid: str = "", status: Optional[str] = None) ->
     return True
 
 
+def _expired_to_zero(w: UsageWindow, now: datetime) -> UsageWindow:
+    if w.resets_at and w.resets_at < now:
+        return UsageWindow(utilization=0.0, resets_at=None)
+    return w
+
+
+def expire_windows(u: Usage, now: datetime) -> Usage:
+    """Нулира прозорците с минал reset, както load_cache, но за кеша в паметта.
+
+    Без fetch (пауза без буден дисплей, 429 с Retry-After до час) кешът се рисува с
+    часове: 96% на 5h след reset-а би палил аларма с „reset 0m“. Нищо изтекло → същият
+    обект.
+    """
+    five, week = _expired_to_zero(u.five_hour, now), _expired_to_zero(u.seven_day, now)
+    if five is u.five_hour and week is u.seven_day:
+        return u
+    return replace(u, five_hour=five, seven_day=week)
+
+
 def load_cache() -> Optional[Usage]:
     """Последният persist-нат fetch; None при липсващ/счупен/стар кеш.
 
@@ -382,10 +405,7 @@ def load_cache() -> Optional[Usage]:
         return None
 
     def _win(obj) -> UsageWindow:
-        w = _parse_window(obj)
-        if w.resets_at and w.resets_at < now:
-            return UsageWindow(utilization=0.0, resets_at=None)
-        return w
+        return _expired_to_zero(_parse_window(obj), now)
 
     acc = data.get("account")
     if not isinstance(acc, dict):

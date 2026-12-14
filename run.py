@@ -433,6 +433,7 @@ def _loop(drivers) -> int:
                       f"вместо замразени числа", file=sys.stderr)
                 last_usage = None
             if last_usage is not None:
+                last_usage = uc.expire_windows(last_usage, datetime.now(timezone.utc))
                 # account (uuid от token-а на числата + статус) влиза в кеша при всеки
                 # fetch, а status-ът се пресмята на ВСЕКИ цикъл (и в 429 backoff) —
                 # смяна на login насред изчакването не оставя стар `match` на диска
