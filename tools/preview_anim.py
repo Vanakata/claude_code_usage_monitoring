@@ -192,7 +192,7 @@ def assert_ink_covered():
 
 def slice1():
     assert_ink_covered()
-    lim = sc.CTX_LIMIT
+    lim = sc.ctx_limit(session_of(0))
     rows = [
         delta_row("calm — и трите пръстена наведнъж (WK прекосява 70% -> цялата дъга)",
                   usage_of(39, 60), session_of(0.25 * lim),
@@ -343,7 +343,7 @@ def text_panel(title, lines):
 
 
 def slice2():
-    lim = sc.CTX_LIMIT
+    lim = sc.ctx_limit(session_of(0))
     A, B = "preview-a", "preview-b"
     calm_left = (20, 50, 260, 200)
     big = (40, 44, 252, 300)
@@ -451,7 +451,7 @@ def no_pulse_case(title, tick1, tick2):
 
 def slice3():
     A, B = "preview-a", "preview-b"
-    warn, lim = sc.CTX_WARN, sc.CTX_LIMIT
+    warn, lim = sc.CTX_WARN, sc.ctx_limit(session_of(0))
     t = lambda p5, pwk, tok, sid=A: (usage_of(p5, pwk), SNAP,  # noqa: E731
                                      session_of(tok, sid))
     rows = [
@@ -477,7 +477,7 @@ def slice3():
 
 
 if __name__ == "__main__":
-    print(f"CTX_WARN={sc.CTX_WARN} CTX_LIMIT={sc.CTX_LIMIT} "
+    print(f"CTX_WARN={sc.CTX_WARN} LIMIT={sc.ctx_limit(session_of(0))} "
           f"FOCUS_CTX_ENTER={R.FOCUS_CTX_ENTER} theme={THEME}")
     print("wrote", slice1())
     print("wrote", slice2())

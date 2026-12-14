@@ -47,6 +47,7 @@ Unit тестове (stdlib `unittest`, без pytest): `.\.venv\Scripts\python.
 | `CLAUDE_USAGE_LAT` / `_LON` | `42.70` / `23.32` | локация за auto theme (София; изток +) |
 | `CLAUDE_USAGE_ALARM_PCT` | `95` | праг за червена аларма + рамка |
 | `CLAUDE_USAGE_CTX_WARN` | _(hook)_ | жълт CTX + чертичката. Празно → където проговаря context-budget-watch hook-ът: `CLAUDE_HANDOFF_WARN_TOKENS` (env блокът на `~/.claude/settings.json`, после процесният env — task-ът не получава env блока на Claude Code) > калибрацията > 150K. Чете се при старт; `python session_client.py` печата стойността и източника. |
+| `CLAUDE_USAGE_CTX_LIMIT` | _(модела)_ | червен CTX + 100% на дъгата. Празно → където Claude Code компактира сесията: auto-compact прозорецът на модела ѝ − 33K. Прозорецът: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` > `modelSettings.<модел>.autoCompactWindow` (`/autocompact`) > `autoCompactWindow` > auto 400K, с таван контекста на модела (1M или 200K); изключена компакция → контекстът. Не се виждат `--autocompact` и project/managed settings. Чете се веднъж на модел; CLI-ят печата и него. |
 | `CLAUDE_USAGE_SETTLE` | `4` | сек. чакане след replug (MCU boot) |
 
 ## Архитектура
