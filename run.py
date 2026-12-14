@@ -62,6 +62,7 @@ import profile_client as pc  # noqa: E402
 import screensaver as saver  # noqa: E402
 import session_client as sc  # noqa: E402
 import usage_client as uc  # noqa: E402
+import waiting_client as wc  # noqa: E402
 
 INTERVAL = int(os.environ.get("CLAUDE_USAGE_INTERVAL", "15"))
 # `/usage` е реверс-инженерен API — кешираме отговора за да не тропаме често (429 риск).
@@ -188,10 +189,37 @@ def _session():
         return None
 
 
+class _WaitingFeed:
+    """Чакащите сесии от devBook, веднъж на тик. devBook върви, когато го пуснеш: спрян
+    или счупен -> [] и екранът е бюджетът. В лога е само смяната отговаря ↔ не отговаря,
+    иначе спрян devBook би бил ред на всеки 15 s."""
+
+    def __init__(self):
+        self.up = None  # None = още не е питан
+
+    def read(self) -> list:
+        try:
+            waiting = wc.fetch()
+        except wc.DevBookError as exc:
+            if self.up is not False:
+                print(f"[run] devBook: {exc} — само бюджетът", file=sys.stderr)
+            self.up = False
+            return []
+        except Exception:  # бъг в parse-а не бива да сваля бюджета (като _session)
+            print("[run] devBook отговорът не се чете — само бюджетът", file=sys.stderr)
+            traceback.print_exc()
+            return []
+        if self.up is not True:
+            print(f"[run] devBook отговаря ({wc.DEVBOOK_URL}) — чакащите сесии са от него")
+        self.up = True
+        return waiting
+
+
 class TuringDriver:
     """Serial Turing дисплей: preflight + connect + reconnect + TURMO kill."""
 
     shows_session_cost = True
+    shows_waiting = True
 
     def __init__(self):
         import display as d
@@ -199,7 +227,10 @@ class TuringDriver:
         self.lcd = None
         kill_turmo()  # разчисти порта при старт
 
-    def tick(self, usage, snap, session) -> None:
+    def tick(self, usage, snap, session, waiting=()) -> None:
+        """`waiting` — чакащите сесии от devBook (waiting_client, подредени). Докато има
+        поне една, целият екран е тях и екранът е буден, и от гъбите, и от черното.
+        Бюджетът се връща на първия тик без чакаща, а сънят е пак по _screen_phase."""
         for _ in range(4):  # позволи няколко чисти reconnect-а в рамките на тика
             try:
                 if self.lcd is None:
@@ -214,7 +245,9 @@ class TuringDriver:
                 # screensaver: пропускаме render когато screen е off (спестява serial трафик
                 # и запазва MCU-то от излишни bitmap-и до чер екран). В SAVER фазата
                 # кадрите идват от animate() -> d.saver_step между тиковете.
-                phase = _screen_phase(datetime.now(timezone.utc))
+                # Чакаща сесия буди екрана: тя не пише в транскрипта, докато чака,
+                # и last_activity би го приспала насред чакането.
+                phase = AWAKE if waiting else _screen_phase(datetime.now(timezone.utc))
                 saver_on = getattr(self.lcd, "_saver_on", False)
                 if phase == OFF:
                     if saver_on:
@@ -239,13 +272,18 @@ class TuringDriver:
                     self.lcd.ScreenOn()
                     self.lcd._screen_off = False
                     self.lcd._dash_base = False  # force full redraw при събуждане
+                    self.lcd._wait_frame = None
                     print("[run] turing: screensaver OFF")
-                self.d.render(self.lcd, usage, snap, session)
+                if waiting:
+                    self.d.render_waiting(self.lcd, waiting, usage)
+                else:
+                    self.d.render(self.lcd, usage, snap, session)
                 if getattr(self.lcd, "_needs_reinit", False):
                     self._drop()
                     print("[run] turing: serial reopen — чист reconnect", file=sys.stderr)
                     continue  # чист reconnect веднага, в същия тик
-                print(_status_line("turing", usage, session, snap))
+                print(_waiting_line("turing", waiting) if waiting
+                      else _status_line("turing", usage, session, snap))
                 return
             except Exception as exc:  # serial/render -> reconnect следващия тик
                 msg = str(exc)
@@ -297,6 +335,7 @@ class SmallTvDriver:
     """
 
     shows_session_cost = False  # без суми по дизайн → без `ccusage session` (~2.5 s)
+    shows_waiting = False       # чакащите са само на Turing: devBook не върви при SmallTV-то
 
     def __init__(self):
         import display_smalltv as backend
@@ -310,7 +349,7 @@ class SmallTvDriver:
     def animate(self):
         return None  # SmallTV не се анимира (flash, JPEG push)
 
-    def tick(self, usage, snap, session) -> None:
+    def tick(self, usage, snap, session, waiting=()) -> None:  # waiting: само Turing
         now = time.monotonic()
         phase = _screen_phase(datetime.now(timezone.utc))
         # смяна на фазата минава веднага, а не до 60s по-късно. В SAVER/OFF няма какво
@@ -366,6 +405,12 @@ def _status_line(name, usage, session, snap) -> str:
             f"wk {usage.seven_day.utilization:.0f}%{ctx_s}{ses_s}")
 
 
+def _waiting_line(name, waiting) -> str:
+    """Лог редът, докато екранът е на чакащите: колко и коя е първата (тя е клавишът)."""
+    first = waiting[0]
+    return f"[run] {name}: чакат {len(waiting)} — първата {first.project} ({first.kind})"
+
+
 def _stale(u) -> bool:
     """True когато in-memory кешът е надживял CACHE_MAX_AGE.
 
@@ -404,6 +449,8 @@ def _loop(drivers) -> int:
     # Кешът покрива дупката, а 12h правилото пази от замразени числа за дни.
     penalty = 0  # 429 backoff множител: 1, 2, 4, 8, 16 → cap 30
     next_fetch = 0.0  # monotonic deadline; 0 = дърпай веднага при старт
+    # devBook само ако някой дисплей показва чакащите (SmallTV машината не го пита)
+    feed = _WaitingFeed() if any(drv.shows_waiting for drv in drivers) else None
     try:
         while True:
             # всяко викане отменя предното -> броим само текущата итерация
@@ -441,8 +488,10 @@ def _loop(drivers) -> int:
             session = _session()
             if any(drv.shows_session_cost for drv in drivers):
                 _attach_session_cost(snap, session)
+            # веднъж на тик (15 s), точно преди рисуването; devBook сам пита на 10 s
+            waiting = feed.read() if feed else []
             for drv in drivers:  # всеки backend независимо; един падне -> другият върви
-                drv.tick(last_usage, snap, session)
+                drv.tick(last_usage, snap, session, waiting)
             _idle_until(time.monotonic() + INTERVAL, drivers)
     except KeyboardInterrupt:
         print("\n[run] спрян")
