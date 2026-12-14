@@ -15,7 +15,9 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 import display as d  # noqa: E402
+import render as render_mod  # noqa: E402
 import usage_client as uc  # noqa: E402
+import waiting_client as wc  # noqa: E402
 import ccusage_client as cc  # noqa: E402
 import session_client as sc  # noqa: E402
 
@@ -71,3 +73,60 @@ d.render(fake, usage, snap, session)  # render() рисува пълния dashb
 out = os.path.join(ROOT, "work", "bg-previews", "layout_preview.png")
 fake.canvas.save(out)
 print("wrote", out)
+
+
+# --- Екранът с чакащите сесии: 1, 3 и 6 чакащи + аларма, в двете теми ---
+# Измислени проекти и заглавия (repo-то е public). Стрелката и emoji-то проверяват
+# знаците, които RobotoMono няма.
+def _w(project, wait, mins, title, state="waiting"):
+    """Сесия във формата на devBook /api/sessions — минава през истинския parse()."""
+    return {"project": project, "cwd": "C:\\src\\" + project, "sessions": [{
+        "pid": 1000 + mins, "state": state, "wait": wait, "title": title, "name": None,
+        "statusUpdatedAt": (now - timedelta(minutes=mins)).astimezone().isoformat(),
+        "startedAt": (now - timedelta(hours=30)).astimezone().isoformat()}]}
+
+
+WAITING = wc.parse({"projects": [
+    _w("billing-service", "approval", 3, "Миграция на фактурите към новата схема → EF Core 10"),
+    _w("web-shop", "answer", 12, "Кой от двата варианта за кешa на количката да вземем? 🛒"),
+    _w("api-gateway", "approval", 41, "Rate limiting по клиент: fixed window или token bucket"),
+    _w("docs-site", "action", 95, "Публикуване на release notes за 2.4"),
+    _w("mobile-app-with-a-rather-long-folder-name", "answer", 7,
+       "Push нотификациите не идват на Android 15 след смяната на FCM ключа и "
+       "трябва да решим дали да върнем стария ключ или да преиздадем"),
+    _w("infra", "action", 1500, None),
+    _w("reports", None, 2, "работи — не е в списъка", state="working"),
+    _w("settings-panel", None, 30, "отворен /config — не е в списъка"),
+]})
+alarm_usage = uc.Usage(
+    five_hour=uc.UsageWindow(97.0, now + timedelta(hours=1)),
+    seven_day=uc.UsageWindow(62.0, now + timedelta(days=3)),
+    generated_at=now,
+)
+CASES = [
+    ("бюджет", None, usage),
+    ("1 чакаща", WAITING[:1], usage),
+    ("3 чакащи", WAITING[:3], usage),
+    ("6 чакащи (+1)", WAITING, usage),
+    ("3 чакащи + 5H аларма", WAITING[:3], alarm_usage),
+    ("1 чакаща + аларма", WAITING[3:4], alarm_usage),
+]
+label_f = ImageFont.truetype(render_mod.FONT_BOLD, 14)
+for theme in ("dark", "light"):
+    os.environ["CLAUDE_USAGE_THEME"] = theme
+    cols, pad, top = 2, 16, 24
+    sheet = Image.new("RGB", (cols * (480 + pad) + pad, 3 * (320 + top + pad) + pad), (60, 60, 60))
+    sd = ImageDraw.Draw(sheet)
+    for i, (label, waiting, u) in enumerate(CASES):
+        fake = FakeLcd()
+        if waiting:
+            d.render_waiting(fake, waiting, u)
+        else:
+            d.render(fake, u, snap, session)
+        x = pad + (i % cols) * (480 + pad)
+        y = pad + (i // cols) * (320 + top + pad)
+        sd.text((x, y), label, font=label_f, fill=(230, 230, 230))
+        sheet.paste(fake.canvas, (x, y + top))
+    out = os.path.join(ROOT, "work", "bg-previews", f"waiting-{theme}.png")
+    sheet.save(out)
+    print("wrote", out)

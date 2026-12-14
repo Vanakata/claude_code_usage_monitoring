@@ -280,6 +280,7 @@ def connect(port: str = COM_PORT) -> LcdCommRevA:
     lcd._dash_sid = None    # session_id на показания CTX
     lcd._pulse_on = False   # върхът на CTX дъгата пулсира (animate() между тиковете)
     lcd._pulse_phase = 0
+    lcd._wait_frame = None  # огледало на екрана с чакащите (None = не е на екрана)
     return lcd
 
 
@@ -293,6 +294,7 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     на върха на CTX дъгата се решава тук, а фазите му между тиковете рисува animate().
     """
     profile = pc.get_profile()
+    lcd._wait_frame = None  # екранът с чакащите вече не е там -> следващият е пълен кадър
     prev_mode = getattr(lcd, "_dash_mode", None)
     mode = render_mod.pick_focus_mode(usage, session, prev_mode)
     today = date.today()
@@ -360,6 +362,19 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     lcd._pulse_due = time.monotonic() + PULSE_PHASE_SEC
 
 
+def render_waiting(lcd: LcdCommRevA, waiting, usage) -> None:
+    """Екранът с чакащите сесии (render_mod.render_waiting). Влизане -> пълен кадър,
+    после само променените 32px плочки (възрастта мърда всяка минута, редът — при
+    смяна на списъка). Бюджетът след това е пълен кадър: `_dash_mode` е замразен, така
+    че ако focus режимът се е сменил междувременно, връщането е влизане във focus (sweep)."""
+    frame = render_mod.render_waiting(waiting, 480, 320, usage=usage)
+    for box in saver.dirty_tiles(getattr(lcd, "_wait_frame", None), frame):
+        lcd.DisplayPILImage(frame.crop(box), box[0], box[1])
+    lcd._wait_frame = frame
+    lcd._dash_base = False  # връщане към бюджета -> пълен кадър, показаното не важи
+    lcd._pulse_on = False   # animate() иначе рисува върха на CTX дъгата върху списъка
+
+
 def _fmt_ring(key: str, value) -> str:
     return f"{value // 1000}K" if key == "ctx" else f"{value:.0f}%"
 
@@ -408,6 +423,7 @@ SAVER_FRAME_SEC = 0.2
 
 def saver_start(lcd) -> None:
     lcd._saver_on = True
+    lcd._wait_frame = None  # гъбите рисуват върху екрана с чакащите
     lcd._saver_t0 = time.monotonic()
     lcd._saver_due = lcd._saver_t0  # първият кадър веднага, следващите през SAVER_FRAME_SEC
     lcd._saver_prev = None  # първият кадър е пълен

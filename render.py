@@ -1192,6 +1192,211 @@ def render_dashboard(usage, snap, w: int, h: int,
     return img
 
 
+# --- Чакащите сесии (само Turing): целият екран, докато поне една Claude сесия чака ---
+# Първата (картата горе) е тази, към която води клавишът на devBook „следващата, която
+# ме чака“ — редът е от waiting_client и тук не се пипа.
+WAIT_KIND_LABEL = {"approval": "одобрение", "answer": "отговор", "action": "действие"}
+WAIT_ROWS = 4          # редове под картата: виждат се 1 + WAIT_ROWS сесии
+_WAIT_HDR = 44
+_WAIT_CARD = (10, 52, 470, 138)
+_WAIT_SOLO = (10, 52, 470, 310)
+_WAIT_ROW_Y0 = 146
+_WAIT_ROW_H = 40
+# RobotoMono няма стрелки, отметки и emoji: без глиф знакът просто изчезва („a → b“ става
+# „a  b“). Честите се заменят с ASCII, другите се махат заедно с двойния интервал.
+_GLYPH_SWAPS = {"→": "->", "←": "<-", "⇒": "=>", "↔": "<->", "✓": "+", "✔": "+",
+                "✗": "x", "✘": "x", "•": "·"}
+
+
+@lru_cache(maxsize=4096)
+def _has_glyph(path: str, ch: str) -> bool:
+    """Има ли шрифтът знака: рисува го и го сравнява с .notdef (кодова точка без глиф)."""
+    def bits(s):
+        im = Image.new("L", (40, 40), 0)
+        ImageDraw.Draw(im).text((4, 4), s, font=_font(path, 20), fill=255)
+        return im.tobytes()
+    return bits(ch) != bits("\U000E0001")
+
+
+def renderable(text: str, path: str) -> str:
+    """Текстът без знаците, които шрифтът няма (заменени или махнати), с единични интервали."""
+    out = []
+    for ch in text:
+        if ch.isspace():
+            out.append(" ")
+        elif _has_glyph(path, ch):
+            out.append(ch)
+        else:
+            out.append(_GLYPH_SWAPS.get(ch, ""))
+    return " ".join("".join(out).split())
+
+
+def _fit(text: str, font, max_px: float) -> str:
+    """Текстът в max_px пиксела, отрязан с „…“ отзад."""
+    if font.getlength(text) <= max_px:
+        return text
+    while text and font.getlength(text + "…") > max_px:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def _wrap(text: str, font, max_px: float, max_lines: int) -> list:
+    """До max_lines реда по думи; каквото не се събира, се реже с „…“ на последния."""
+    words, lines = text.split(), []
+    while words and len(lines) < max_lines - 1:
+        line = words.pop(0)
+        while words and font.getlength(line + " " + words[0]) <= max_px:
+            line += " " + words.pop(0)
+        lines.append(_fit(line, font, max_px))  # дума, по-дълга от реда (път, URL)
+    if words:
+        lines.append(_fit(" ".join(words), font, max_px))
+    return lines
+
+
+def wait_split(n: int) -> tuple:
+    """(колко се виждат, колко остават за „+N още“)."""
+    shown = min(n, 1 + WAIT_ROWS)
+    return shown, n - shown
+
+
+def wait_age(since, now: datetime) -> str:
+    """Откога чака: „<1 мин“, „7 мин“, „1ч 05м“, „2д 3ч“. Без време — „?“."""
+    if since is None:
+        return "?"
+    mins = max(0, int((now - since).total_seconds() // 60))
+    if mins < 1:
+        return "<1 мин"
+    if mins < 60:
+        return f"{mins} мин"
+    if mins < 24 * 60:
+        return f"{mins // 60}ч {mins % 60:02d}м"
+    return f"{mins // (24 * 60)}д {mins // 60 % 24}ч"
+
+
+def _wait_color(kind) -> tuple:
+    """Одобрението блокира работа -> кехлибар; отговор — акцент; действие — teal."""
+    return {"approval": DB_AMBER, "answer": ACCENT, "action": TEAL}.get(kind, MUTED)
+
+
+def _wait_label(kind) -> str:
+    return WAIT_KIND_LABEL.get(kind, "чака")
+
+
+def _wait_title(s) -> str:
+    return renderable(s.title or "", FONT_REG)[:300] or "(без заглавие)"
+
+
+def _wait_header(d, w: int, n: int, breaches) -> None:
+    """Header-ът на екрана с чакащите. При аларма — червен, с пробитите прозорци вдясно
+    (както на бюджета): 5H аларма не бива да се крие, докато сесия чака."""
+    hh, cy = _WAIT_HDR, _WAIT_HDR // 2
+    title = f"{n} СЕСИЯ ЧАКА" if n == 1 else f"{n} СЕСИИ ЧАКАТ"
+    if breaches:
+        d.rectangle([0, 0, w, hh], fill=DB_RED)
+        _warn_tri(d, 24, cy, 10)
+        d.text((44, cy), title, font=_font(FONT_BOLD, 17), fill=(255, 255, 255), anchor="lm")
+        d.text((w - 14, cy), "LIMIT  " + "  ".join(breaches), font=_font(FONT_BOLD, 15),
+               fill=(255, 235, 235), anchor="rm")
+        return
+    d.rectangle([0, 0, w, hh], fill=NAVY)
+    d.line([12, hh, w - 12, hh], fill=DIVIDER, width=1)
+    _aa_disk(d, 19.5, cy + 0.5, 5, DB_AMBER)
+    d.text((32, cy), title, font=_font(FONT_BOLD, 16), fill=HEADER_TXT, anchor="lm")
+
+
+def _kind_chip(d, x: int, y: int, kind, size: int, pad: int) -> int:
+    """Етикетът на вида в цветно хапче; връща десния му ръб."""
+    f = _font(FONT_BOLD, size)
+    text = _wait_label(kind).upper()
+    w, h = f.getlength(text) + 2 * pad, size + 10
+    d.rounded_rectangle([x, y, x + w, y + h], radius=h // 2, fill=_wait_color(kind))
+    d.text((x + w / 2, y + h / 2), text, font=f, fill=CARD, anchor="mm")
+    return int(x + w)
+
+
+def _wait_card(d, s, now: datetime, box, solo: bool) -> None:
+    """Първата чакаща — тази, към която води клавишът: карта с рамка в цвета на вида."""
+    x0, y0, x1, y1 = box
+    col = _wait_color(s.kind)
+    d.rounded_rectangle(box, radius=12, fill=CARD, outline=col, width=2)
+    lx, rx = x0 + 16, x1 - 16
+    if solo:
+        _kind_chip(d, lx, y0 + 20, s.kind, 15, 12)
+        d.text((rx, y0 + 33), wait_age(s.since, now), font=_font(FONT_BOLD, 22), fill=col,
+               anchor="rm")
+        pf = _font(FONT_BOLD, 30)
+        d.text((lx, y0 + 82), _fit(renderable(s.project, FONT_BOLD), pf, rx - lx), font=pf,
+               fill=TXT, anchor="lm")
+        tf = _font(FONT_REG, 18)
+        for i, line in enumerate(_wrap(_wait_title(s), tf, rx - lx, 5)):
+            d.text((lx, y0 + 112 + 26 * i), line, font=tf, fill=TXT, anchor="la")
+        return
+    chip_right = _kind_chip(d, lx, y0 + 12, s.kind, 12, 10)
+    age = wait_age(s.since, now)
+    af = _font(FONT_BOLD, 16)
+    d.text((rx, y0 + 23), age, font=af, fill=col, anchor="rm")
+    pf = _font(FONT_BOLD, 20)
+    max_px = rx - af.getlength(age) - 12 - (chip_right + 10)
+    d.text((chip_right + 10, y0 + 23), _fit(renderable(s.project, FONT_BOLD), pf, max_px),
+           font=pf, fill=TXT, anchor="lm")
+    tf = _font(FONT_REG, 14)
+    for i, line in enumerate(_wrap(_wait_title(s), tf, rx - lx, 2)):
+        d.text((lx, y0 + 42 + 20 * i), line, font=tf, fill=TXT, anchor="la")
+
+
+def _wait_row(d, s, now: datetime, y: int, last: bool, more: int = 0) -> None:
+    """`more` — колко не се събират: „+N още“ отива на реда на последното заглавие (под
+    него няма място до долния ръб и рамката на алармата)."""
+    col = _wait_color(s.kind)
+    lx, rx = 28, 462
+    d.rounded_rectangle([14, y + 4, 18, y + 32], radius=2, fill=col)
+    af = _font(FONT_BOLD, 13)
+    age = wait_age(s.since, now)
+    d.text((rx, y + 3), age, font=af, fill=col, anchor="ra")
+    pf, kf = _font(FONT_BOLD, 15), _font(FONT_REG, 12)
+    label = _wait_label(s.kind)
+    room = rx - af.getlength(age) - 12 - lx - kf.getlength(label) - 10
+    project = _fit(renderable(s.project, FONT_BOLD), pf, room)
+    d.text((lx, y + 2), project, font=pf, fill=TXT, anchor="la")
+    d.text((lx + pf.getlength(project) + 10, y + 5), label, font=kf, fill=col, anchor="la")
+    tf = _font(FONT_REG, 12)
+    title_rx = rx
+    if more:
+        mf = _font(FONT_BOLD, 12)
+        tail = f"+{more} още"
+        d.text((rx, y + 21), tail, font=mf, fill=TXT, anchor="ra")
+        title_rx = rx - mf.getlength(tail) - 12
+    d.text((lx, y + 21), _fit(_wait_title(s), tf, title_rx - lx), font=tf, fill=MUTED,
+           anchor="la")
+    if not last:
+        d.line([lx, y + _WAIT_ROW_H - 2, rx, y + _WAIT_ROW_H - 2], fill=DIVIDER, width=1)
+
+
+def render_waiting(waiting, w: int, h: int, now=None, usage=None) -> Image.Image:
+    """Екранът с чакащите сесии (480x320). `waiting` — подреденият списък от
+    waiting_client (project, kind, since, title). `usage` е само за алармата: червен
+    header с пробитите прозорци + рамката, както на бюджета. Чист рендер: `now` идва
+    отвън (default — сега), за да е тестваем."""
+    now = now or datetime.now(timezone.utc)
+    theme = theme_for_now()
+    _apply_theme(theme)
+    img = _background(theme, w, h).copy()
+    d = ImageDraw.Draw(img)
+    breaches = alarm_breaches(usage)
+    _wait_header(d, w, len(waiting), breaches)
+    shown, more = wait_split(len(waiting))
+    if shown == 1:
+        _wait_card(d, waiting[0], now, _WAIT_SOLO, solo=True)
+    elif shown:
+        _wait_card(d, waiting[0], now, _WAIT_CARD, solo=False)
+        for i, s in enumerate(waiting[1:shown]):
+            last = i == shown - 2
+            _wait_row(d, s, now, _WAIT_ROW_Y0 + i * _WAIT_ROW_H, last, more if last else 0)
+    if breaches:
+        d.rounded_rectangle([3, 3, w - 4, h - 4], radius=10, outline=DB_RED, width=6)
+    return img
+
+
 def render_smalltv(usage, snap, bg=None, profile=None) -> Image.Image:
     """Старият SmallTV изглед 'rings': само 5H/WK пръстени + reset, плоски цветове на
     темата. `bg` се игнорира. Default-ът е lenti; dash е render_dashboard на 240x240."""
