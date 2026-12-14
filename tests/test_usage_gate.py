@@ -19,11 +19,12 @@ uc = run.uc
 class _FakeDriver:
     shows_session_cost = False
 
-    def __init__(self, present):
+    def __init__(self, present, shows_waiting=False):
         self.present = present
+        self.shows_waiting = shows_waiting
         self.seen = []
 
-    def tick(self, usage, snap, session):
+    def tick(self, usage, snap, session, waiting=()):
         self.seen.append(usage)
 
     def animate(self):
@@ -34,10 +35,13 @@ def _usage():
     return SimpleNamespace(generated_at=datetime.now(timezone.utc))
 
 
-def _run_loop(drivers, phases, fetch, expire=lambda u, _now: u, cache=None):
-    """Върти _loop за len(phases) итерации; phases[i] е фазата на екрана в итерация i."""
+def _run_loop(drivers, phases, fetch, expire=lambda u, _now: u, cache=None, waiting=None):
+    """Върти _loop за len(phases) итерации; phases[i] е фазата на екрана в итерация i,
+    waiting[i] — чакащите, които devBook връща в итерация i."""
     out = io.StringIO()
     stops = [None] * (len(phases) - 1) + [KeyboardInterrupt]
+    feed = mock.Mock()
+    feed.return_value.read.side_effect = waiting or [[]] * len(phases)
     with mock.patch.object(run.faulthandler, "dump_traceback_later"), \
             mock.patch.object(uc, "load_cache", return_value=cache), \
             mock.patch.object(uc, "fetch_usage", fetch), \
@@ -46,6 +50,7 @@ def _run_loop(drivers, phases, fetch, expire=lambda u, _now: u, cache=None):
             mock.patch.object(run.pc, "active_account", return_value=("uuid", "x")), \
             mock.patch.object(run, "_snapshot", return_value=None), \
             mock.patch.object(run, "_session", return_value=None), \
+            mock.patch.object(run, "_WaitingFeed", feed), \
             mock.patch.object(run, "_screen_phase", side_effect=phases) as phase, \
             mock.patch.object(run, "_idle_until", side_effect=stops), \
             mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
@@ -102,6 +107,18 @@ class LoopGateTest(unittest.TestCase):
         self.assertEqual(out.count("[run] usage: пауза"), 2)
         self.assertEqual(out.count("[run] usage: дърпам"), 1)
         self.assertLess(out.index("дърпам"), out.rindex("пауза"))
+
+    def test_waiting_session_does_not_reopen_the_gate(self):
+        # екранът с чакащите буди Turing-а, но одобрение без таван, оставено вечерта,
+        # би дърпало цяла нощ -> алармата му е от кеша (решение на Иван, 14.12)
+        u = _usage()
+        fetch = mock.Mock(return_value=_usage())
+        drv = _FakeDriver(present=True, shows_waiting=True)
+        w = [object()]
+        with mock.patch.object(run, "API_INTERVAL", 0):
+            _run_loop([drv], [run.OFF] * 3, fetch, cache=u, waiting=[w, w, w])
+        fetch.assert_not_called()
+        self.assertEqual(drv.seen, [u, u, u])
 
 
 class InitialPresenceTest(unittest.TestCase):

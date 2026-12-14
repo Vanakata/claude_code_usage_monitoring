@@ -173,7 +173,8 @@ class SmallAccountTest(unittest.TestCase):
                                           lambda im, m=None: _Rec(im, m, None, img_log)):
                     render.render_dashboard(_usage(10, 10), _snap(),
                                             240, 240, profile=_profile(),
-                                            session=_session(sc.CTX_LIMIT + 1_000),
+                                            session=_session(
+                                                sc.ctx_limit_of("claude-opus-4-8")[0] + 1_000),
                                             mode=mode, account="match")
                 low = [(t, b) for t, b in img_log
                        if b[3] > limit and t != "dev@example.com"]
@@ -281,7 +282,7 @@ class SmallFocusCtxHintTest(unittest.TestCase):
         return [t for t, _ in log]
 
     def test_critical_asks_for_handoff_now(self):
-        self.assertIn("HANDOFF NOW", self._hint(sc.CTX_LIMIT + 1_000))
+        self.assertIn("HANDOFF NOW", self._hint(sc.ctx_limit_of("claude-opus-4-8")[0] + 1_000))
 
     def test_warn_suggests_handoff(self):
         self.assertIn("consider /handoff", self._hint(sc.CTX_WARN + 1_000))

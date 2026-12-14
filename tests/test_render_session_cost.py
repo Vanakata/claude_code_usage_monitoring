@@ -52,7 +52,7 @@ class MiniCtxSubTest(unittest.TestCase):
     def _ctx_sub(self, snap):
         log = _TextLog()
         ring = {"5h": 90.0, "wk": 40.0, "ctx": 379_000}
-        render._draw_minis(log, "5h", ring, {"5h": None, "wk": None}, snap)
+        render._draw_minis(log, "5h", ring, {"5h": None, "wk": None}, snap, 467_000)
         cx, cy, r, _ = render.RING_GEOM["5h"]["ctx"]
         return next((text, fill) for xy, text, fill in log.texts if xy == (cx, cy + r + 18))
 

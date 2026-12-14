@@ -146,6 +146,12 @@ powershell -ExecutionPolicy Bypass -File tools\restart.ps1 -Stop   # kill + Disa
 
 Без тях screensaver-ът е просто черно.
 
+### Чакащите сесии (Turing)
+
+Докато поне една Claude сесия чака теб (одобрение, отговор на въпрос или действие в Desktop), Turing-ът показва нея вместо бюджета: проектът, видът, откога чака и заглавието. Най-горе е тази, която чака най-отдавна от най-спешния вид (одобрение → отговор → действие). Чакаща сесия събужда екрана и от screensaver-а, а бюджетът се връща, щом не остане чакаща. При 5H/WK аларма червената рамка и header-ът остават.
+
+Данните идват от devBook (локално приложение над сесиите на Claude Code) на `http://127.0.0.1:5217` (`CLAUDE_USAGE_DEVBOOK_URL`). Ако devBook не върви, дисплеят показва само бюджета. Сесия влиза в списъка, чак след като чака `CLAUDE_USAGE_WAIT_ENTER_SEC` секунди (10), за да не мига екранът при бързо одобрение. Спряла Desktop сесия, която не си отворил, стои там най-много 2 часа. Проверка без дисплей: `.\.venv\Scripts\python.exe waiting_client.py`.
+
 ## SmallTV Ultra — втори дисплей (HTTP/WiFi)
 
 GeekMagic SmallTV Ultra (240×240) е самостоятелно WiFi устройство — рендираме кадър на PC-то и го push-ваме по HTTP. Споделя `render.py` / `ccusage_client.py` / `usage_client.py` с Turing backend-а.
