@@ -112,5 +112,48 @@ class CacheAccountTest(unittest.TestCase):
         self.assertIsNotNone(uc.load_cache("bbb"))
 
 
+class CacheCredentialsSourceTest(unittest.TestCase):
+    """Кешът от ДРУГ credentials файл не се показва след смяна на пътя.
+
+    Референцията (.claude.json) пада на глобалния ~/.claude.json, когато config
+    dir-ът на личния акаунт няма свой oauthAccount — тогава active_uuid е на
+    служебния и uuid проверката пуска кеша със служебните проценти под името на
+    личния профил.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.work = os.path.join(self.tmp.name, "w", ".credentials.json")
+        self.personal = os.path.join(self.tmp.name, "p", ".credentials.json")
+        p = mock.patch.object(uc, "CACHE_PATH", os.path.join(self.tmp.name, "usage_cache.json"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _save(self, uuid):
+        now = datetime.now(timezone.utc)
+        uc.save_cache(uc.Usage(uc.UsageWindow(40.0, None), uc.UsageWindow(10.0, None),
+                               generated_at=now, account_uuid=uuid, account_checked_at=now),
+                      status="match")
+
+    def test_cache_from_other_credentials_dropped(self):
+        with mock.patch.object(uc, "CREDENTIALS_PATH", self.work):
+            self._save("work-uuid")
+        # референцията е паднала на глобалния -> активният изглежда като служебния
+        with mock.patch.object(uc, "CREDENTIALS_PATH", self.personal):
+            self.assertIsNone(uc.load_cache("work-uuid"))
+
+    def test_cache_from_same_credentials_kept(self):
+        with mock.patch.object(uc, "CREDENTIALS_PATH", self.personal):
+            self._save("p-uuid")
+            self.assertIsNotNone(uc.load_cache("p-uuid"))
+
+    def test_no_local_path_in_cache(self):
+        with mock.patch.object(uc, "CREDENTIALS_PATH", self.personal):
+            self._save("p-uuid")
+        with open(uc.CACHE_PATH, encoding="utf-8") as f:
+            self.assertNotIn(self.tmp.name.replace("\\", "\\\\"), f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

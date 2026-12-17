@@ -363,6 +363,18 @@ def fetch_usage() -> Usage:
     )
 
 
+def _creds_id() -> str:
+    """Отпечатък на credentials файла, от чийто token са числата в кеша.
+
+    Хеш, не пътят — в кеша не отива локален път. load_cache хвърля кеш от друг
+    файл: uuid проверката сама не стига, защото референцията (.claude.json) пада на
+    глобалния ~/.claude.json, ако config dir-ът на избрания файл няма oauthAccount,
+    и тогава „активният“ е служебният, а кешът с неговите % минава под личния профил.
+    """
+    norm = os.path.normcase(os.path.abspath(CREDENTIALS_PATH))
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
 def save_cache(u: Usage, active_uuid: str = "", status: Optional[str] = None) -> bool:
     """Персистира fetch-а на диска (атомарно). Fail-soft — кешът е bonus.
 
@@ -376,6 +388,7 @@ def save_cache(u: Usage, active_uuid: str = "", status: Optional[str] = None) ->
     checked = u.account_checked_at if u.account_uuid else None
     data = {"five_hour": _win(u.five_hour), "seven_day": _win(u.seven_day),
             "generated_at": u.generated_at.isoformat(),
+            "credentials": _creds_id(),
             "account": {"uuid": u.account_uuid or None,
                         "checked_at": checked.isoformat() if checked else None,
                         "status": status or account_status(u.account_uuid, active_uuid)}}
@@ -419,12 +432,17 @@ def load_cache(active_uuid: str = "") -> Optional[Usage]:
     profile_client.active_account()). Кеш с друг account.uuid се хвърля — след смяна
     на акаунта процентите на стария не бива да се показват. Неизвестна страна
     (кеш без uuid или празен active_uuid) -> кешът се пази.
+    Кеш от друг credentials файл (_creds_id) се хвърля винаги; стар кеш без това
+    поле минава само през uuid проверката.
     """
     try:
         with open(CACHE_PATH, encoding="utf-8") as f:
             data = json.load(f)
         gen = datetime.fromisoformat(data["generated_at"])
     except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        return None
+    src = data.get("credentials")
+    if src and src != _creds_id():
         return None
     now = datetime.now(timezone.utc)
     if (now - gen).total_seconds() > CACHE_MAX_AGE:
