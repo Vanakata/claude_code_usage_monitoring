@@ -22,6 +22,8 @@ work/tools/
 
 # Logs (turing-smart-screen logger writes log.log)
 *.log
+# завъртян run.log (run.log.1)
+*.log.[0-9]*
 
 # Runtime persist на последния добър /usage fetch (run.py)
 work/usage_cache.json
@@ -41,3 +43,7 @@ work/smalltv-preview/
 # design preview артефакти (генерирани) + Claude Design zip
 work/design/out/
 /Claude Usage Physical Dashboard.zip
+
+# Screensaver сцени (лични картинки от Canva; repo-то е public) — tools/import_screensaver.py
+assets/screensaver/
+work/saver-preview/

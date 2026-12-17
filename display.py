@@ -35,6 +35,7 @@ import ccusage_client as cc  # noqa: E402
 import session_client as sc  # noqa: E402
 import usage_client as uc  # noqa: E402
 import profile_client as pc  # noqa: E402  — email/org (header overlay)
+import screensaver as saver  # noqa: E402  — гъбите в screensaver фазата
 import render as render_mod  # noqa: E402  — dashboard renderer (споделен; alias, че да не се сблъска с функцията render())
 
 # rtscts: ако MCU-то задържи CTS, write без timeout блокира целия процес завинаги.
@@ -148,17 +149,17 @@ def push_ring_delta(lcd, frame: Image.Image, mode, keys) -> list:
 # --- Sweep: пръстенът „дотичва" от старата до новата стойност ---
 SWEEP_STEPS = 6
 SWEEP_STEP_SEC = 0.25
-SWEEP_MIN_DELTA = 10.0  # % от пръстена; за CTX — 10% от CTX_LIMIT
+SWEEP_MIN_DELTA = 10.0  # % от пръстена; за CTX — 10% от LIMIT на сесията
 # Пръстени със sweep по mode. Mini gauges (r=24) във focus mode-овете остават instant.
 _SWEEP_KEYS = {None: ("5h", "wk", "ctx"), "5h": ("5h",), "wk": ("wk",), "ctx": ("ctx",)}
 
 
-def _ring_pct(key: str, value) -> float:
-    return value / sc.CTX_LIMIT * 100 if key == "ctx" else value
+def _ring_pct(key: str, value, ctx_limit: int) -> float:
+    return value / ctx_limit * 100 if key == "ctx" else value
 
 
 def _plan_sweeps(prev_mode, mode, need_full: bool, shown: dict, prev_sid,
-                 real: dict, sid) -> dict:
+                 real: dict, sid, ctx_limit: int) -> dict:
     """{ключ: (от, до)} — кои пръстени да „дотичат" този тик. Празен = instant.
 
     - влизане във focus 5h/wk: големият пръстен тръгва от 0;
@@ -183,7 +184,7 @@ def _plan_sweeps(prev_mode, mode, need_full: bool, shown: dict, prev_sid,
             frm = old
         elif need_full or old is None or not same_session:
             continue
-        elif abs(_ring_pct(key, to) - _ring_pct(key, old)) < SWEEP_MIN_DELTA:
+        elif abs(_ring_pct(key, to, ctx_limit) - _ring_pct(key, old, ctx_limit)) < SWEEP_MIN_DELTA:
             continue
         else:
             frm = old
@@ -279,6 +280,7 @@ def connect(port: str = COM_PORT) -> LcdCommRevA:
     lcd._dash_sid = None    # session_id на показания CTX
     lcd._pulse_on = False   # върхът на CTX дъгата пулсира (animate() между тиковете)
     lcd._pulse_phase = 0
+    lcd._wait_frame = None  # огледало на екрана с чакащите (None = не е на екрана)
     return lcd
 
 
@@ -292,6 +294,7 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     на върха на CTX дъгата се решава тук, а фазите му между тиковете рисува animate().
     """
     profile = pc.get_profile()
+    lcd._wait_frame = None  # екранът с чакащите вече не е там -> следващият е пълен кадър
     prev_mode = getattr(lcd, "_dash_mode", None)
     mode = render_mod.pick_focus_mode(usage, session, prev_mode)
     today = date.today()
@@ -319,8 +322,9 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
                  or prev_mode != mode)
     shown = {} if fresh else getattr(lcd, "_dash_shown", {})
     prev_sid = None if fresh else getattr(lcd, "_dash_sid", None)
-    plan = _plan_sweeps(prev_mode, mode, need_full, shown, prev_sid, real, sid)
-    pulse = _pulse_wanted(shown.get("ctx"), prev_sid, real["ctx"], sid)
+    limit = sc.ctx_limit(session)
+    plan = _plan_sweeps(prev_mode, mode, need_full, shown, prev_sid, real, sid, limit)
+    pulse = _pulse_wanted(shown.get("ctx"), prev_sid, real["ctx"], sid, limit)
     # пулсът продължава от фазата, на която е, за да не мигне върхът на тика
     if pulse and not getattr(lcd, "_pulse_on", False):
         lcd._pulse_phase = 0
@@ -358,17 +362,31 @@ def render(lcd: LcdCommRevA, usage, snap, session=None) -> None:
     lcd._pulse_due = time.monotonic() + PULSE_PHASE_SEC
 
 
+def render_waiting(lcd: LcdCommRevA, waiting, usage) -> None:
+    """Екранът с чакащите сесии (render_mod.render_waiting). Влизане -> пълен кадър,
+    после само променените 32px плочки (възрастта мърда всяка минута, редът — при
+    смяна на списъка). Бюджетът след това е пълен кадър: `_dash_mode` е замразен, така
+    че ако focus режимът се е сменил междувременно, връщането е влизане във focus (sweep)."""
+    frame = render_mod.render_waiting(waiting, 480, 320, usage=usage)
+    for box in saver.dirty_tiles(getattr(lcd, "_wait_frame", None), frame):
+        lcd.DisplayPILImage(frame.crop(box), box[0], box[1])
+    lcd._wait_frame = frame
+    lcd._dash_base = False  # връщане към бюджета -> пълен кадър, показаното не важи
+    lcd._pulse_on = False   # animate() иначе рисува върха на CTX дъгата върху списъка
+
+
 def _fmt_ring(key: str, value) -> str:
     return f"{value // 1000}K" if key == "ctx" else f"{value:.0f}%"
 
 
-# --- Pulse: върхът на CTX дъгата свети, докато контекстът расте над WARN ---
+# --- Pulse: върхът на CTX дъгата свети, докато контекстът расте над WARN (или над
+# LIMIT, ако моделът на сесията компактира преди WARN) ---
 PULSE_PHASES = 6
 PULSE_PHASE_SEC = 0.24  # 6 x 0.24 s ≈ 0.7 Hz
 
 
-def _pulse_wanted(prev_tok, prev_sid, tok, sid) -> bool:
-    return (tok is not None and prev_tok is not None and tok >= sc.CTX_WARN
+def _pulse_wanted(prev_tok, prev_sid, tok, sid, ctx_limit: int) -> bool:
+    return (tok is not None and prev_tok is not None and tok >= min(sc.CTX_WARN, ctx_limit)
             and sid is not None and sid == prev_sid and tok > prev_tok)
 
 
@@ -396,6 +414,46 @@ def animate(lcd) -> float | None:
     # закъснели ли сме (SmallTV push в `both`, бавен serial) — без поредица наваксващи кадри
     lcd._pulse_due = max(lcd._pulse_due + PULSE_PHASE_SEC, now + PULSE_PHASE_SEC / 2)
     return max(0.0, lcd._pulse_due - time.monotonic())
+
+
+# Screensaver анимацията (гъбите): кадър на SAVER_FRAME_SEC между тиковете, само
+# променените плочки — черният фон стои, затова кадърът е ~1/3 от екрана.
+SAVER_FRAME_SEC = 0.2
+
+
+def saver_start(lcd) -> None:
+    lcd._saver_on = True
+    lcd._wait_frame = None  # гъбите рисуват върху екрана с чакащите
+    lcd._saver_t0 = time.monotonic()
+    lcd._saver_due = lcd._saver_t0  # първият кадър веднага, следващите през SAVER_FRAME_SEC
+    lcd._saver_prev = None  # първият кадър е пълен
+
+
+def saver_stop(lcd) -> None:
+    lcd._saver_on = False
+    lcd._saver_prev = None
+    lcd._dash_base = False  # dashboard-ът се рисува наново при следващия render()
+
+
+def saver_step(lcd) -> float | None:
+    """Следващият кадър на screensaver-а (run._idle_until го вика като animate()).
+
+    Връща след колко секунди да се извика пак, None ако screensaver-ът не върви.
+    Закъснее ли кадърът (бавен serial), не наваксваме — просто следващият е по-късно.
+    """
+    if not getattr(lcd, "_saver_on", False):
+        return None
+    now = time.monotonic()
+    if now < lcd._saver_due:
+        return lcd._saver_due - now
+    img = saver.frame(now - lcd._saver_t0, 480, 320)
+    if img is None:  # сцените изчезнаха — run.py ще мине на ScreenOff на следващия тик
+        return None
+    for box in saver.dirty_tiles(lcd._saver_prev, img):
+        lcd.DisplayPILImage(img.crop(box), box[0], box[1])
+    lcd._saver_prev = img
+    lcd._saver_due = max(lcd._saver_due + SAVER_FRAME_SEC, now + SAVER_FRAME_SEC / 2)
+    return max(0.0, lcd._saver_due - time.monotonic())
 
 
 def render_once() -> int:

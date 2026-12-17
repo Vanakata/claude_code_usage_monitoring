@@ -234,13 +234,24 @@ FOCUS_5H_ENTER = int(os.environ.get("CLAUDE_USAGE_FOCUS_5H_ENTER", "85"))
 FOCUS_5H_EXIT = int(os.environ.get("CLAUDE_USAGE_FOCUS_5H_EXIT", "80"))
 FOCUS_WK_ENTER = int(os.environ.get("CLAUDE_USAGE_FOCUS_WK_ENTER", "85"))
 FOCUS_WK_EXIT = int(os.environ.get("CLAUDE_USAGE_FOCUS_WK_EXIT", "80"))
-# Focus ENTER/EXIT дериват от sc.CTX_WARN (което идва от hook-калибрацията).
+# Focus ENTER/EXIT дериват от sc.CTX_WARN (където проговаря hook-ът).
 # Default: ENTER е 50K под WARN (вижда се още преди hook-ът да проговори),
-# EXIT е още 50K по-ниско за hysteresis buffer. Env override-ват директно.
+# EXIT е още 50K по-ниско за hysteresis buffer. Env override-ват директно, а
+# ctx_focus_band ги сваля под LIMIT на сесията.
 FOCUS_CTX_ENTER = int(os.environ.get("CLAUDE_USAGE_FOCUS_CTX_ENTER", "0")) \
                   or max(50_000, sc.CTX_WARN - 50_000)
 FOCUS_CTX_EXIT = int(os.environ.get("CLAUDE_USAGE_FOCUS_CTX_EXIT", "0")) \
                  or max(30_000, sc.CTX_WARN - 100_000)
+
+
+def ctx_focus_band(session) -> tuple:
+    """(ENTER, EXIT) на CTX focus за сесията. Модел, който компактира преди WARN (200K
+    контекст, малък /autocompact), иначе стига LIMIT в calm и HANDOFF NOW не се вижда.
+    Floor-ът е на сваления праг: без него при малък прозорец EXIT е под контекста след
+    компакцията и focus-ът не излиза."""
+    limit = sc.ctx_limit(session)
+    return (min(FOCUS_CTX_ENTER, max(50_000, limit - 50_000)),
+            min(FOCUS_CTX_EXIT, max(30_000, limit - 100_000)))
 
 
 def pick_focus_mode(usage, session, prev_mode):
@@ -261,7 +272,7 @@ def pick_focus_mode(usage, session, prev_mode):
 
     if _hits(fh, FOCUS_5H_ENTER, FOCUS_5H_EXIT, prev_mode == "5h"):
         return "5h"
-    if _hits(ctx, FOCUS_CTX_ENTER, FOCUS_CTX_EXIT, prev_mode == "ctx"):
+    if _hits(ctx, *ctx_focus_band(session), prev_mode == "ctx"):
         return "ctx"
     if _hits(wk, FOCUS_WK_ENTER, FOCUS_WK_EXIT, prev_mode == "wk"):
         return "wk"
@@ -693,12 +704,12 @@ def ring_values(usage, session) -> dict:
             "ctx": session.tokens if session else None}
 
 
-def _ctx_ring_look(tok):
+def _ctx_ring_look(tok, limit: int):
     """(pct, цвят, център) на CTX пръстен по tokens. None -> празен пръстен и „—"."""
     if tok is None:
         return None, MUTED, "—"
-    col = _ctx_status_color(sc.status_for(tok))
-    return min(100.0, tok / sc.CTX_LIMIT * 100), col, f"{tok // 1000}K"
+    col = _ctx_status_color(sc.status_for(tok, limit))
+    return min(100.0, tok / limit * 100), col, f"{tok // 1000}K"
 
 
 def session_label(session, maxlen: int) -> str:
@@ -710,7 +721,7 @@ def session_label(session, maxlen: int) -> str:
     return (slug if len(slug) <= room else slug[:room - 1] + "…") + more
 
 
-def _draw_minis(d, mode, ring, wins: dict, snap) -> None:
+def _draw_minis(d, mode, ring, wins: dict, snap, limit: int) -> None:
     """Двата mini gauge-а на focus mode: 5H/WK в % + reset, CTX в K токени + цената на
     сесията (SES)."""
     for key, label in (("5h", "5H"), ("wk", "WK"), ("ctx", "CTX")):
@@ -719,7 +730,7 @@ def _draw_minis(d, mode, ring, wins: dict, snap) -> None:
         cx, cy, r, th = RING_GEOM[mode][key]
         sub_fill = MUTED
         if key == "ctx":
-            pct, col, center = _ctx_ring_look(ring["ctx"])
+            pct, col, center = _ctx_ring_look(ring["ctx"], limit)
             sub = _session_cost(snap)[0]
             if snap and snap.session_unpriced:
                 sub_fill = DB_AMBER
@@ -730,10 +741,10 @@ def _draw_minis(d, mode, ring, wins: dict, snap) -> None:
         _draw_mini_gauge(d, cx, cy, r, th, pct, col, center, label, sub, sub_fill)
 
 
-def _draw_warn_tick(d, geom) -> None:
+def _draw_warn_tick(d, geom, limit: int) -> None:
     """Чертичка на CTX_WARN по CTX пръстена: 100% на дъгата е LIMIT, а hook-ът проговаря
     на WARN. Минава през лентата и стърчи 3px навън (в маската на display: r+_MASK_PAD)."""
-    _draw_ring_tick(d, geom, sc.CTX_WARN / sc.CTX_LIMIT, TXT)
+    _draw_ring_tick(d, geom, sc.CTX_WARN / limit, TXT)
 
 
 def _draw_ring_tick(d, geom, frac, color) -> None:
@@ -754,17 +765,17 @@ def _draw_ring_tick(d, geom, frac, color) -> None:
     d.bitmap((x0, y0), m.reduce(_SS), fill=color)
 
 
-def _draw_ctx_tip(d, geom, tok: int, glow: float) -> None:
+def _draw_ctx_tip(d, geom, tok: int, limit: int, glow: float) -> None:
     """Светещ връх в края на CTX дъгата („горящ фитил"). glow 0..1: 0 = цветът на
     статуса, 1 = най-ярко (lerp към бяло) и най-голямо петно. Ползва се за pulse-а.
     """
     cx, cy, r, th = geom
-    pct = min(100.0, tok / sc.CTX_LIMIT * 100)
+    pct = min(100.0, tok / limit * 100)
     ang = math.radians(-90 + pct / 100 * 360)
     rr = r + 0.5 - th / 2  # средата на stroke-а (непрекъснати координати, като _aa_ring)
     tx, ty = cx + 0.5 + rr * math.cos(ang), cy + 0.5 + rr * math.sin(ang)
     rad = th * (0.45 + 0.2 * glow)
-    base = _ctx_status_color(sc.status_for(tok))
+    base = _ctx_status_color(sc.status_for(tok, limit))
     col = tuple(min(255, round(c + (255 - c) * 0.55 * glow)) for c in base)
     _aa_disk(d, tx, ty, rad, col)
 
@@ -785,7 +796,7 @@ def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
 
     # CTX ring (bottom, по-голям — гледа се най-често)
     cx, cy, r, th = geo["ctx"]
-    ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"])
+    ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"], sc.ctx_limit(session))
     _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val, 24, ctx_col)
     d.text((cx, 305), session_label(session, 22), font=_font(FONT_BOLD, 11), fill=MUTED,
            anchor="ma")
@@ -799,7 +810,8 @@ def _big_calm(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
 
 
 def _big_focus_rate(d, w: int, h: int, mode: str, window, win_pct, ring,
-                    label: str, window_total_min: float, snap, wins: dict) -> None:
+                    label: str, window_total_min: float, snap, wins: dict,
+                    limit: int) -> None:
     """Общ layout за focus_5h и focus_wk. `wins` = {"5h"|"wk": прозорец} за mini-тата.
 
     Голяма дъга ляво-център, ETA/reset отдолу, side bar с mini gauges + cost panel.
@@ -833,7 +845,7 @@ def _big_focus_rate(d, w: int, h: int, mode: str, window, win_pct, ring,
     rx0 = 300
     rx1 = w - 10
     # 2 малки gauges горе
-    _draw_minis(d, mode, ring, wins, snap)
+    _draw_minis(d, mode, ring, wins, snap, limit)
     # cost panel долу — отдолу под mini-те
     _draw_cost_panel(d, rx0, 160, rx1, h - 8, snap)
 
@@ -841,22 +853,23 @@ def _big_focus_rate(d, w: int, h: int, mode: str, window, win_pct, ring,
 def _big_focus_5h(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """5H focus: голям 5h gauge + ETA + страничен WK/CTX + cost."""
     _big_focus_rate(d, w, h, "5h", fh, fh.utilization if fh else None, ring,
-                    "5H", WIN_5H_MIN, snap, {"5h": fh, "wk": wk})
+                    "5H", WIN_5H_MIN, snap, {"5h": fh, "wk": wk}, sc.ctx_limit(session))
 
 
 def _big_focus_wk(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """WK focus: голям WK gauge + ETA (седмичен хоризонт) + страничен 5h/CTX + cost."""
     _big_focus_rate(d, w, h, "wk", wk, wk.utilization if wk else None, ring,
-                    "WK", WIN_WK_MIN, snap, {"5h": fh, "wk": wk})
+                    "WK", WIN_WK_MIN, snap, {"5h": fh, "wk": wk}, sc.ctx_limit(session))
 
 
 def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> None:
     """CTX focus: голям CTX gauge (token count в центъра) + compact hint + странична 5H/WK."""
     tok = session.tokens if session else 0
-    status = sc.status_for(tok)
+    limit = sc.ctx_limit(session)
+    status = sc.status_for(tok, limit)
 
     # Голям CTX ring (показваната стойност — ring["ctx"]; hint-ът долу е по реалната)
-    ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"])
+    ctx_pct, ctx_col, ctx_val = _ctx_ring_look(ring["ctx"], limit)
     cx, cy, r, th = RING_GEOM["ctx"]["ctx"]
     # „1000K" при 48px е 146px мастило, а дупката на пръстена е 141px
     _draw_big_ring(d, cx, cy, r, th, ctx_pct, ctx_col, ctx_val,
@@ -870,7 +883,7 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
     d.text((x + label_f.getlength("SES "), 280), ses_s, font=value_f, fill=ses_col, anchor="ls")
 
     # Slug + cap: под долния ръб на пръстена (y=256)
-    d.text((145, 290), f"{session_label(session, 19)}  /{sc.CTX_LIMIT // 1000}K",
+    d.text((145, 290), f"{session_label(session, 19)}  /{limit // 1000}K",
            font=_font(FONT_BOLD, 12), fill=MUTED, anchor="ma")
 
     # Action hint — долу, под slug-а
@@ -885,7 +898,7 @@ def _big_focus_ctx(d, w: int, h: int, usage, snap, session, fh, wk, ring) -> Non
                anchor="mm")
 
     # Right side: mini 5H + WK + cost
-    _draw_minis(d, "ctx", ring, {"5h": fh, "wk": wk}, snap)
+    _draw_minis(d, "ctx", ring, {"5h": fh, "wk": wk}, snap, limit)
     _draw_cost_panel(d, 300, 160, w - 10, h - 8, snap)
 
 
@@ -1038,7 +1051,7 @@ def _small_header(d, w: int, alarm: bool, breaches, models, session, age) -> Non
     d.text((20, cy), session_label(session, room), font=left_f, fill=HEADER_TXT, anchor="lm")
 
 
-def _small_calm(d, fh, wk, ring) -> None:
+def _small_calm(d, fh, wk, ring, limit: int) -> None:
     """Calm: 5H + WK горе (reset › прогноза при reset), CTX по-голям долу."""
     geo = SMALL_RING_GEOM[None]
     for key, win in (("5h", fh), ("wk", wk)):
@@ -1055,15 +1068,15 @@ def _small_calm(d, fh, wk, ring) -> None:
         _text_parts(d, cx, cy + r + 22, parts)
 
     cx, cy, r, th = geo["ctx"]
-    pct, col, val = _ctx_ring_look(ring["ctx"])
+    pct, col, val = _ctx_ring_look(ring["ctx"], limit)
     _draw_big_ring(d, cx, cy, r, th, pct, col, val, 20 if len(val) <= 4 else 17, col)
     # над реда на акаунта (SMALL_ACCOUNT_Y); пръстенът на тази височина е само x 93..147
     d.text((10, 216), "CTX", font=_font(FONT_BOLD, 13), fill=MUTED, anchor="ls")
-    d.text((230, 216), f"/{sc.CTX_LIMIT // 1000}K", font=_font(FONT_REG, 11), fill=MUTED,
+    d.text((230, 216), f"/{limit // 1000}K", font=_font(FONT_REG, 11), fill=MUTED,
            anchor="rs")
 
 
-def _small_focus(d, mode: str, fh, wk, ring, session) -> None:
+def _small_focus(d, mode: str, fh, wk, ring, session, limit: int) -> None:
     """Focus: голям пръстен ляво + 2 реда отдолу (като Turing) + 2 mini-та вдясно."""
     geom = SMALL_RING_GEOM[mode][mode]
     cx, cy, r, th = geom
@@ -1071,11 +1084,11 @@ def _small_focus(d, mode: str, fh, wk, ring, session) -> None:
            anchor="ma")
     y1, y2 = cy + r + 8, cy + r + 25
     if mode == "ctx":
-        pct, col, val = _ctx_ring_look(ring["ctx"])
+        pct, col, val = _ctx_ring_look(ring["ctx"], limit)
         _draw_big_ring(d, cx, cy, r, th, pct, col, val, 32 if len(val) <= 4 else 26, col)
-        d.text((cx, y1), f"limit {sc.CTX_LIMIT // 1000}K", font=_font(FONT_REG, 11),
+        d.text((cx, y1), f"limit {limit // 1000}K", font=_font(FONT_REG, 11),
                fill=MUTED, anchor="ma")
-        hint = _ctx_hint(sc.status_for(session.tokens) if session else None)
+        hint = _ctx_hint(sc.status_for(session.tokens, limit) if session else None)
         if hint:
             text, col, box = hint
             if box:
@@ -1104,8 +1117,8 @@ def _small_focus(d, mode: str, fh, wk, ring, session) -> None:
             continue
         g = SMALL_RING_GEOM[mode][key]
         if key == "ctx":
-            pct, col, center = _ctx_ring_look(ring["ctx"])
-            sub = f"/{sc.CTX_LIMIT // 1000}K"
+            pct, col, center = _ctx_ring_look(ring["ctx"], limit)
+            sub = f"/{limit // 1000}K"
         else:
             pct, win = ring[key], wins[key]
             col, center = _ring_color(pct), f"{pct:.0f}%" if pct is not None else "--"
@@ -1146,6 +1159,7 @@ def render_dashboard(usage, snap, w: int, h: int,
     alarm = bool(breaches)
     ring = ring_values(usage, session)
     ring.update(ring_override or {})
+    limit = sc.ctx_limit(session)
 
     if big:
         _draw_big_header(d, w, 44, DB_RED if alarm else NAVY, alarm, breaches, models,
@@ -1156,18 +1170,18 @@ def render_dashboard(usage, snap, w: int, h: int,
             "ctx": _big_focus_ctx,
         }
         (dispatch.get(mode) or _big_calm)(d, w, h, usage, snap, session, fh, wk, ring)
-        _draw_warn_tick(d, RING_GEOM[mode]["ctx"])
+        _draw_warn_tick(d, RING_GEOM[mode]["ctx"], limit)
         if ctx_tip is not None and ring["ctx"]:
-            _draw_ctx_tip(d, RING_GEOM[mode]["ctx"], ring["ctx"], ctx_tip)
+            _draw_ctx_tip(d, RING_GEOM[mode]["ctx"], ring["ctx"], limit, ctx_tip)
     else:  # 240x240 (SmallTV)
         if not models and session and session.model:
             models = [session.model]  # ccusage мълчи -> моделът от сесията
         _small_header(d, w, alarm, breaches, models, session, usage_age_label(usage))
         if mode in ("5h", "wk", "ctx"):
-            _small_focus(d, mode, fh, wk, ring, session)
+            _small_focus(d, mode, fh, wk, ring, session, limit)
         else:
-            _small_calm(d, fh, wk, ring)
-        _draw_warn_tick(d, SMALL_RING_GEOM[mode]["ctx"])
+            _small_calm(d, fh, wk, ring, limit)
+        _draw_warn_tick(d, SMALL_RING_GEOM[mode]["ctx"], limit)
         _small_account(d, w, profile, account)
 
     if alarm:  # червена рамка около целия екран
@@ -1175,6 +1189,211 @@ def render_dashboard(usage, snap, w: int, h: int,
         off = bw // 2
         d.rounded_rectangle([off, off, w - 1 - off, h - 1 - off], radius=10,
                             outline=DB_RED, width=bw)
+    return img
+
+
+# --- Чакащите сесии (само Turing): целият екран, докато поне една Claude сесия чака ---
+# Първата (картата горе) е тази, към която води клавишът на devBook „следващата, която
+# ме чака“ — редът е от waiting_client и тук не се пипа.
+WAIT_KIND_LABEL = {"approval": "одобрение", "answer": "отговор", "action": "действие"}
+WAIT_ROWS = 4          # редове под картата: виждат се 1 + WAIT_ROWS сесии
+_WAIT_HDR = 44
+_WAIT_CARD = (10, 52, 470, 138)
+_WAIT_SOLO = (10, 52, 470, 310)
+_WAIT_ROW_Y0 = 146
+_WAIT_ROW_H = 40
+# RobotoMono няма стрелки, отметки и emoji: без глиф знакът просто изчезва („a → b“ става
+# „a  b“). Честите се заменят с ASCII, другите се махат заедно с двойния интервал.
+_GLYPH_SWAPS = {"→": "->", "←": "<-", "⇒": "=>", "↔": "<->", "✓": "+", "✔": "+",
+                "✗": "x", "✘": "x", "•": "·"}
+
+
+@lru_cache(maxsize=4096)
+def _has_glyph(path: str, ch: str) -> bool:
+    """Има ли шрифтът знака: рисува го и го сравнява с .notdef (кодова точка без глиф)."""
+    def bits(s):
+        im = Image.new("L", (40, 40), 0)
+        ImageDraw.Draw(im).text((4, 4), s, font=_font(path, 20), fill=255)
+        return im.tobytes()
+    return bits(ch) != bits("\U000E0001")
+
+
+def renderable(text: str, path: str) -> str:
+    """Текстът без знаците, които шрифтът няма (заменени или махнати), с единични интервали."""
+    out = []
+    for ch in text:
+        if ch.isspace():
+            out.append(" ")
+        elif _has_glyph(path, ch):
+            out.append(ch)
+        else:
+            out.append(_GLYPH_SWAPS.get(ch, ""))
+    return " ".join("".join(out).split())
+
+
+def _fit(text: str, font, max_px: float) -> str:
+    """Текстът в max_px пиксела, отрязан с „…“ отзад."""
+    if font.getlength(text) <= max_px:
+        return text
+    while text and font.getlength(text + "…") > max_px:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def _wrap(text: str, font, max_px: float, max_lines: int) -> list:
+    """До max_lines реда по думи; каквото не се събира, се реже с „…“ на последния."""
+    words, lines = text.split(), []
+    while words and len(lines) < max_lines - 1:
+        line = words.pop(0)
+        while words and font.getlength(line + " " + words[0]) <= max_px:
+            line += " " + words.pop(0)
+        lines.append(_fit(line, font, max_px))  # дума, по-дълга от реда (път, URL)
+    if words:
+        lines.append(_fit(" ".join(words), font, max_px))
+    return lines
+
+
+def wait_split(n: int) -> tuple:
+    """(колко се виждат, колко остават за „+N още“)."""
+    shown = min(n, 1 + WAIT_ROWS)
+    return shown, n - shown
+
+
+def wait_age(since, now: datetime) -> str:
+    """Откога чака: „<1 мин“, „7 мин“, „1ч 05м“, „2д 3ч“. Без време — „?“."""
+    if since is None:
+        return "?"
+    mins = max(0, int((now - since).total_seconds() // 60))
+    if mins < 1:
+        return "<1 мин"
+    if mins < 60:
+        return f"{mins} мин"
+    if mins < 24 * 60:
+        return f"{mins // 60}ч {mins % 60:02d}м"
+    return f"{mins // (24 * 60)}д {mins // 60 % 24}ч"
+
+
+def _wait_color(kind) -> tuple:
+    """Одобрението блокира работа -> кехлибар; отговор — акцент; действие — teal."""
+    return {"approval": DB_AMBER, "answer": ACCENT, "action": TEAL}.get(kind, MUTED)
+
+
+def _wait_label(kind) -> str:
+    return WAIT_KIND_LABEL.get(kind, "чака")
+
+
+def _wait_title(s) -> str:
+    return renderable(s.title or "", FONT_REG)[:300] or "(без заглавие)"
+
+
+def _wait_header(d, w: int, n: int, breaches) -> None:
+    """Header-ът на екрана с чакащите. При аларма — червен, с пробитите прозорци вдясно
+    (както на бюджета): 5H аларма не бива да се крие, докато сесия чака."""
+    hh, cy = _WAIT_HDR, _WAIT_HDR // 2
+    title = f"{n} СЕСИЯ ЧАКА" if n == 1 else f"{n} СЕСИИ ЧАКАТ"
+    if breaches:
+        d.rectangle([0, 0, w, hh], fill=DB_RED)
+        _warn_tri(d, 24, cy, 10)
+        d.text((44, cy), title, font=_font(FONT_BOLD, 17), fill=(255, 255, 255), anchor="lm")
+        d.text((w - 14, cy), "LIMIT  " + "  ".join(breaches), font=_font(FONT_BOLD, 15),
+               fill=(255, 235, 235), anchor="rm")
+        return
+    d.rectangle([0, 0, w, hh], fill=NAVY)
+    d.line([12, hh, w - 12, hh], fill=DIVIDER, width=1)
+    _aa_disk(d, 19.5, cy + 0.5, 5, DB_AMBER)
+    d.text((32, cy), title, font=_font(FONT_BOLD, 16), fill=HEADER_TXT, anchor="lm")
+
+
+def _kind_chip(d, x: int, y: int, kind, size: int, pad: int) -> int:
+    """Етикетът на вида в цветно хапче; връща десния му ръб."""
+    f = _font(FONT_BOLD, size)
+    text = _wait_label(kind).upper()
+    w, h = f.getlength(text) + 2 * pad, size + 10
+    d.rounded_rectangle([x, y, x + w, y + h], radius=h // 2, fill=_wait_color(kind))
+    d.text((x + w / 2, y + h / 2), text, font=f, fill=CARD, anchor="mm")
+    return int(x + w)
+
+
+def _wait_card(d, s, now: datetime, box, solo: bool) -> None:
+    """Първата чакаща — тази, към която води клавишът: карта с рамка в цвета на вида."""
+    x0, y0, x1, y1 = box
+    col = _wait_color(s.kind)
+    d.rounded_rectangle(box, radius=12, fill=CARD, outline=col, width=2)
+    lx, rx = x0 + 16, x1 - 16
+    if solo:
+        _kind_chip(d, lx, y0 + 20, s.kind, 15, 12)
+        d.text((rx, y0 + 33), wait_age(s.since, now), font=_font(FONT_BOLD, 22), fill=col,
+               anchor="rm")
+        pf = _font(FONT_BOLD, 30)
+        d.text((lx, y0 + 82), _fit(renderable(s.project, FONT_BOLD), pf, rx - lx), font=pf,
+               fill=TXT, anchor="lm")
+        tf = _font(FONT_REG, 18)
+        for i, line in enumerate(_wrap(_wait_title(s), tf, rx - lx, 5)):
+            d.text((lx, y0 + 112 + 26 * i), line, font=tf, fill=TXT, anchor="la")
+        return
+    chip_right = _kind_chip(d, lx, y0 + 12, s.kind, 12, 10)
+    age = wait_age(s.since, now)
+    af = _font(FONT_BOLD, 16)
+    d.text((rx, y0 + 23), age, font=af, fill=col, anchor="rm")
+    pf = _font(FONT_BOLD, 20)
+    max_px = rx - af.getlength(age) - 12 - (chip_right + 10)
+    d.text((chip_right + 10, y0 + 23), _fit(renderable(s.project, FONT_BOLD), pf, max_px),
+           font=pf, fill=TXT, anchor="lm")
+    tf = _font(FONT_REG, 14)
+    for i, line in enumerate(_wrap(_wait_title(s), tf, rx - lx, 2)):
+        d.text((lx, y0 + 42 + 20 * i), line, font=tf, fill=TXT, anchor="la")
+
+
+def _wait_row(d, s, now: datetime, y: int, last: bool, more: int = 0) -> None:
+    """`more` — колко не се събират: „+N още“ отива на реда на последното заглавие (под
+    него няма място до долния ръб и рамката на алармата)."""
+    col = _wait_color(s.kind)
+    lx, rx = 28, 462
+    d.rounded_rectangle([14, y + 4, 18, y + 32], radius=2, fill=col)
+    af = _font(FONT_BOLD, 13)
+    age = wait_age(s.since, now)
+    d.text((rx, y + 3), age, font=af, fill=col, anchor="ra")
+    pf, kf = _font(FONT_BOLD, 15), _font(FONT_REG, 12)
+    label = _wait_label(s.kind)
+    room = rx - af.getlength(age) - 12 - lx - kf.getlength(label) - 10
+    project = _fit(renderable(s.project, FONT_BOLD), pf, room)
+    d.text((lx, y + 2), project, font=pf, fill=TXT, anchor="la")
+    d.text((lx + pf.getlength(project) + 10, y + 5), label, font=kf, fill=col, anchor="la")
+    tf = _font(FONT_REG, 12)
+    title_rx = rx
+    if more:
+        mf = _font(FONT_BOLD, 12)
+        tail = f"+{more} още"
+        d.text((rx, y + 21), tail, font=mf, fill=TXT, anchor="ra")
+        title_rx = rx - mf.getlength(tail) - 12
+    d.text((lx, y + 21), _fit(_wait_title(s), tf, title_rx - lx), font=tf, fill=MUTED,
+           anchor="la")
+    if not last:
+        d.line([lx, y + _WAIT_ROW_H - 2, rx, y + _WAIT_ROW_H - 2], fill=DIVIDER, width=1)
+
+
+def render_waiting(waiting, w: int, h: int, now=None, usage=None) -> Image.Image:
+    """Екранът с чакащите сесии (480x320). `waiting` — подреденият списък от
+    waiting_client (project, kind, since, title). `usage` е само за алармата: червен
+    header с пробитите прозорци + рамката, както на бюджета. Чист рендер: `now` идва
+    отвън (default — сега), за да е тестваем."""
+    now = now or datetime.now(timezone.utc)
+    theme = theme_for_now()
+    _apply_theme(theme)
+    img = _background(theme, w, h).copy()
+    d = ImageDraw.Draw(img)
+    breaches = alarm_breaches(usage)
+    _wait_header(d, w, len(waiting), breaches)
+    shown, more = wait_split(len(waiting))
+    if shown == 1:
+        _wait_card(d, waiting[0], now, _WAIT_SOLO, solo=True)
+    elif shown:
+        _wait_card(d, waiting[0], now, _WAIT_CARD, solo=False)
+        for i, s in enumerate(waiting[1:shown]):
+            last = i == shown - 2
+            _wait_row(d, s, now, _WAIT_ROW_Y0 + i * _WAIT_ROW_H, last, more if last else 0)
+    if breaches:
+        d.rounded_rectangle([3, 3, w - 4, h - 4], radius=10, outline=DB_RED, width=6)
     return img
 
 
@@ -1296,12 +1515,13 @@ def render_smalltv_lenti(usage, snap, session=None, profile=None) -> Image.Image
     fhp = fh.utilization if fh else None
     wkp = wk.utilization if wk else None
     tok = session.tokens if session else None
-    ctx_status = sc.status_for(tok) if tok is not None else None
+    limit = sc.ctx_limit(session)
+    ctx_status = sc.status_for(tok, limit) if tok is not None else None
     models = snap.block.models if snap and snap.block else []
 
     breaches = alarm_breaches(usage)      # 5H/WK ≥ ALARM_PCT
     alarm = bool(breaches)
-    critical = (tok is not None and tok >= sc.CTX_LIMIT) and not alarm  # alarm печели
+    critical = (tok is not None and tok >= limit) and not alarm  # alarm печели
 
     # --- header (пада под banner-а при alarm) ---
     if alarm:
@@ -1326,13 +1546,13 @@ def render_smalltv_lenti(usage, snap, session=None, profile=None) -> Image.Image
     # --- 3 gauge ленти: label + лента + голямо число + под него countdown/лимит ---
     # 5H/WK subtext = колко остава до reset на брояча; CTX = лимит (или RESTART при crit).
     ctx_col = _l_ctx_color(ctx_status)
-    ctx_frac = min(1.0, tok / max(sc.CTX_LIMIT, 1)) if tok is not None else 0.0
-    ctx_warn = sc.CTX_WARN / sc.CTX_LIMIT if sc.CTX_WARN < sc.CTX_LIMIT else None
+    ctx_frac = min(1.0, tok / max(limit, 1)) if tok is not None else 0.0
+    ctx_warn = sc.CTX_WARN / limit if sc.CTX_WARN < limit else None
     ctx_val = f"{tok // 1000}K" if tok is not None else "--"
     if critical:
         ctx_sub = "RESTART"
     elif tok is not None:
-        ctx_sub = f"/{sc.CTX_LIMIT // 1000}K"
+        ctx_sub = f"/{limit // 1000}K"
     else:
         ctx_sub = ""
     c5, cwk = _l_rate_color(fhp), _l_rate_color(wkp)
