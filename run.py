@@ -462,7 +462,7 @@ def _idle_until(deadline: float, drivers) -> None:
 def _loop(drivers) -> int:
     # кеш — на usage грешка (429/мрежа) рисуваме последното добро; при старт се
     # зарежда от диска, за да не виси '--' докато 429-ките отшумят след рестарт
-    last_usage = uc.load_cache()
+    last_usage = uc.load_cache(pc.active_account()[0])
     if last_usage:
         age = datetime.now(timezone.utc) - last_usage.generated_at
         print(f"[run] usage от disk кеша ({uc._fmt_delta(age)} стар)")

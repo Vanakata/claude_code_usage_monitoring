@@ -26,7 +26,25 @@ from usage_client import (CREDENTIALS_PATH, PROFILE_URL, UsageError, _get_json,
 # Акаунтът, който Claude Code ПОКАЗВА като активен (oauthAccount). Не е източник
 # на auth — token-ът в credentials може да е от друг акаунт (видяно: oauthAccount
 # = личен gmail, token = A1 team) и тогава екранът тихо показва чужди проценти.
-CLAUDE_JSON_PATH = os.path.expanduser("~/.claude.json")
+
+
+def resolve_claude_json_path(creds_path: str = CREDENTIALS_PATH) -> str:
+    """Референцията за mismatch проверката — от същия config dir като credentials-а.
+
+    `<dir на credentials>/.claude.json` с oauthAccount (така Claude Code пази
+    състоянието при CLAUDE_CONFIG_DIR); иначе глобалният ~/.claude.json.
+    """
+    local = os.path.join(os.path.dirname(creds_path), ".claude.json")
+    try:
+        with open(local, encoding="utf-8") as f:
+            if (json.load(f) or {}).get("oauthAccount"):
+                return local
+    except (OSError, ValueError, AttributeError):
+        pass
+    return os.path.expanduser("~/.claude.json")
+
+
+CLAUDE_JSON_PATH = resolve_claude_json_path()
 
 
 class ProfileError(RuntimeError):
